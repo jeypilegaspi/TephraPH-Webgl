@@ -1,0 +1,1308 @@
+import './styles.css';
+import * as THREE from 'three';
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import {
+  DEFAULT_ERUPTION_MINUTES,
+  DEFAULT_SIM_MINUTES,
+  DisplayOptions,
+  EffectiveSimState,
+  SimulationDurationConfig,
+  SimulationParams,
+  TimeInterpMode,
+  VolcanoPreset,
+} from './types';
+import { PHILIPPINE_VOLCANO_PRESETS, getVolcanoPresetById } from './presets';
+import { GebcoDemStore } from './demLoader';
+import { VolcanicTerrain } from './terrain';
+import { Tephra4DSimulation } from './simulation';
+import { WindFieldVisualizer } from './windArrows';
+import { IsopachContourOverlay, sampleDepositGrid } from './contours';
+import {
+  DepositValueUnit,
+  exportDepositGridToCsv,
+  ImportedDepositResult,
+  parseDepositFile,
+  worldKmToLatLon,
+} from './depositImport';
+import {
+  buildSampleTimeSeriesCsv,
+  evaluateSimulationState,
+  LoadedTimeSeries,
+  parseTimeSeriesFile,
+} from './timeSeries';
+import { export3DPhotoPng, exportTopDownRasterMapPng } from './rasterExport';
+import { SimulationVideoRecorder, VideoExportMode, VideoPhase } from './videoExport';
+
+function compassLabel(deg: number): string {
+  const dirs = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
+  return dirs[Math.round((((deg % 360) + 360) % 360) / 22.5) % 16];
+}
+
+function formatSimTime(simMinutes: number): string {
+  const totalSeconds = Math.floor(simMinutes * 60);
+  const hrs = Math.floor(totalSeconds / 3600);
+  const mins = Math.floor((totalSeconds % 3600) / 60);
+  const secs = totalSeconds % 60;
+  return [hrs, mins, secs].map((v) => String(v).padStart(2, '0')).join(':');
+}
+
+function formatMerKgS(mer1e7: number): string {
+  const kgS = Math.max(0, mer1e7 * 1e7);
+  if (kgS < 1e3) return '0 kg/s';
+  const exp = Math.floor(Math.log10(kgS));
+  const mant = kgS / Math.pow(10, exp);
+  return `${mant.toFixed(1)} × 10^${exp} kg/s`;
+}
+
+function formatSigned(v: number, digits = 2): string {
+  const sign = v > 0.0005 ? '+' : '';
+  return `${sign}${v.toFixed(digits)}`;
+}
+
+function classifyAshfallHazard(kgM2: number): { label: string; cls: string } {
+  if (kgM2 < 0.1) return { label: 'No measurable ashfall', cls: '' };
+  if (kgM2 < 1.0) return { label: 'Trace Ashfall (< 1 mm)', cls: 'trace' };
+  if (kgM2 < 5.0) return { label: 'Light Ashfall (1–5 mm)', cls: 'light' };
+  if (kgM2 < 20.0) return { label: 'Moderate Ashfall (5–20 mm)', cls: 'moderate' };
+  if (kgM2 < 100.0) return { label: 'Heavy Ashfall (2–10 cm)', cls: 'heavy' };
+  return { label: 'Severe / Roof-Load Hazard (> 10 cm)', cls: 'severe' };
+}
+
+function main(): void {
+  const canvas = document.getElementById('webgl-canvas') as HTMLCanvasElement;
+
+  const renderer = new THREE.WebGLRenderer({
+    canvas,
+    antialias: true,
+    powerPreference: 'high-performance',
+  });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.08;
+
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x070d19);
+  scene.fog = new THREE.FogExp2(0x070d19, 0.0042);
+
+  const camera = new THREE.PerspectiveCamera(48, window.innerWidth / window.innerHeight, 0.2, 460);
+
+  const controls = new OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.06;
+  controls.autoRotate = false;
+  controls.autoRotateSpeed = 0.15;
+  controls.maxPolarAngle = Math.PI * 0.485;
+  controls.minDistance = 12;
+  controls.maxDistance = 175;
+
+  // Lighting
+  const hemiLight = new THREE.HemisphereLight(0x88b4e8, 0x1e293b, 0.85);
+  scene.add(hemiLight);
+
+  const sunLight = new THREE.DirectionalLight(0xfff1dc, 1.45);
+  sunLight.position.set(55, 75, 35);
+  scene.add(sunLight);
+
+  const ventLight = new THREE.PointLight(0xff6b2b, 3.2, 26, 1.6);
+  scene.add(ventLight);
+
+  // Core scene systems
+  let activePreset: VolcanoPreset = PHILIPPINE_VOLCANO_PRESETS[0];
+  let presetRequestToken = 0;
+  const demStore = new GebcoDemStore();
+
+  const terrain = new VolcanicTerrain(activePreset);
+  scene.add(terrain.group);
+
+  const simulation = new Tephra4DSimulation(terrain);
+  scene.add(simulation.points);
+
+  const contours = new IsopachContourOverlay();
+  scene.add(contours.group);
+
+  const windViz = new WindFieldVisualizer();
+  scene.add(windViz.group);
+
+  // 3D hover reticle ring on terrain
+  const hoverRingGeom = new THREE.RingGeometry(0.65, 1.05, 32);
+  hoverRingGeom.rotateX(-Math.PI / 2);
+  const hoverRingMat = new THREE.MeshBasicMaterial({
+    color: 0x38bdf8,
+    side: THREE.DoubleSide,
+    transparent: true,
+    opacity: 0.9,
+    depthTest: false,
+  });
+  const hoverMarker = new THREE.Mesh(hoverRingGeom, hoverRingMat);
+  hoverMarker.visible = false;
+  scene.add(hoverMarker);
+
+  // State
+  let importedDeposit: ImportedDepositResult | null = null;
+  let loadedTimeSeries: LoadedTimeSeries | null = null;
+  let timeInterpMode: TimeInterpMode = 'hermite';
+
+  const durations: SimulationDurationConfig = {
+    eruptionDurationMin: DEFAULT_ERUPTION_MINUTES,
+    simulationDurationMin: DEFAULT_SIM_MINUTES,
+  };
+
+  const baseParams: SimulationParams = { ...activePreset.params };
+
+  const display: DisplayOptions = {
+    showIsopach: true,
+    showContours: true,
+    showWindVectors: true,
+    showWireframe: false,
+    showLandmarks: true,
+  };
+
+  let isPlaying = false;
+  let playbackSpeed = 1;
+  // 1x = true real-time (1 real second = 1 simulated second = 1/60 sim minutes)
+  const BASE_SIM_MINUTES_PER_SEC = 1 / 60;
+
+  const resolveStateAt = (tMin: number): EffectiveSimState =>
+    evaluateSimulationState(tMin, baseParams, durations, loadedTimeSeries, timeInterpMode);
+
+  // HUD references
+  const elStatTime = document.getElementById('stat-time')!;
+  const elStatActive = document.getElementById('stat-active')!;
+  const elStatDeposited = document.getElementById('stat-deposited')!;
+  const elStatThickness = document.getElementById('stat-thickness')!;
+  const elPhase = document.getElementById('timeline-phase')!;
+  const elTimelineEndLabel = document.getElementById('timeline-end-label')!;
+  const elCutoffMarker = document.getElementById('eruption-cutoff-marker')!;
+
+  const selectPreset = document.getElementById('volcano-preset') as HTMLSelectElement;
+  const elProvince = document.getElementById('volcano-province')!;
+  const elElev = document.getElementById('volcano-elev')!;
+  const elCoords = document.getElementById('volcano-coords')!;
+  const elDemBadge = document.getElementById('dem-badge')!;
+  const elScenario = document.getElementById('volcano-scenario')!;
+  const elSummary = document.getElementById('volcano-summary')!;
+
+  // Timing & time-variable schedule DOM
+  const inputEruptionDur = document.getElementById('param-eruption-dur') as HTMLInputElement;
+  const inputSimDur = document.getElementById('param-sim-dur') as HTMLInputElement;
+  const timeSeriesInput = document.getElementById('timeseries-file-input') as HTMLInputElement;
+  const btnImportTimeSeries = document.getElementById('btn-import-timeseries') as HTMLButtonElement;
+  const selectTimeInterp = document.getElementById('timeseries-interp') as HTMLSelectElement;
+  const btnSampleTimeSeries = document.getElementById('btn-sample-timeseries') as HTMLButtonElement;
+  const btnClearTimeSeries = document.getElementById('btn-clear-timeseries') as HTMLButtonElement;
+  const elTimeSeriesStatus = document.getElementById('timeseries-status')!;
+  const elSparklineBox = document.getElementById('sparkline-box')!;
+  const sparklineCanvas = document.getElementById('timeseries-sparkline') as HTMLCanvasElement;
+  const elRateH = document.getElementById('rate-h')!;
+  const elRateMer = document.getElementById('rate-mer')!;
+  const elRateWs = document.getElementById('rate-ws')!;
+  const elRateWd = document.getElementById('rate-wd')!;
+
+  // Hover inspector DOM
+  const toggleCoupledBuoyancy = document.getElementById('toggle-coupled-buoyancy') as HTMLInputElement;
+  const elPhysicsTelemetry = document.getElementById('physics-telemetry')!;
+  const elPhysLnb = document.getElementById('phys-lnb')!;
+  const elPhysRho = document.getElementById('phys-rho')!;
+  const elPhysMass = document.getElementById('phys-mass')!;
+
+  const elHoverBox = document.getElementById('hover-inspector')!;
+  const elInspectCoords = document.getElementById('inspect-coords')!;
+  const elInspectSource = document.getElementById('inspect-source')!;
+  const elInspectDist = document.getElementById('inspect-dist')!;
+  const elInspectElev = document.getElementById('inspect-elev')!;
+  const elInspectLoad = document.getElementById('inspect-load')!;
+  const elInspectThick = document.getElementById('inspect-thick')!;
+  const elInspectHazard = document.getElementById('inspect-hazard')!;
+
+  // Deposit import/export DOM
+  const fileInput = document.getElementById('deposit-file-input') as HTMLInputElement;
+  const btnImportDeposit = document.getElementById('btn-import-deposit') as HTMLButtonElement;
+  const selectImportUnit = document.getElementById('import-unit') as HTMLSelectElement;
+  const btnExportPhoto = document.getElementById('btn-export-photo') as HTMLButtonElement;
+  const btnExportRaster = document.getElementById('btn-export-raster') as HTMLButtonElement;
+  const btnRecordVideo = document.getElementById('btn-record-video') as HTMLButtonElement;
+  const selectVideoMode = document.getElementById('video-export-mode') as HTMLSelectElement;
+  const btnExportCsv = document.getElementById('btn-export-csv') as HTMLButtonElement;
+  const elRecPill = document.getElementById('rec-pill')!;
+  const elRecLabel = document.getElementById('rec-label')!;
+  const btnClearImport = document.getElementById('btn-clear-import') as HTMLButtonElement;
+  const elImportStatus = document.getElementById('import-status')!;
+  const elDropOverlay = document.getElementById('drop-overlay')!;
+
+  const scrubber = document.getElementById('timeline-scrubber') as HTMLInputElement;
+  const btnPlay = document.getElementById('btn-play') as HTMLButtonElement;
+  const selectSpeed = document.getElementById('sim-speed') as HTMLSelectElement;
+  const btnReset = document.getElementById('btn-reset') as HTMLButtonElement;
+  const btnCamera = document.getElementById('btn-camera') as HTMLButtonElement;
+  const btnTogglePanel = document.getElementById('btn-toggle-panel') as HTMLButtonElement;
+  const panelBody = document.getElementById('panel-body')!;
+
+  // Populate Philippine volcano dropdown
+  for (const preset of PHILIPPINE_VOLCANO_PRESETS) {
+    const opt = document.createElement('option');
+    opt.value = preset.id;
+    opt.textContent = `${preset.name} (${preset.province.split(',')[0]})`;
+    selectPreset.appendChild(opt);
+  }
+
+  const getActiveDepositGrid = (): Float32Array =>
+    importedDeposit ? importedDeposit.grid : simulation.depositGrid;
+
+  const refreshDepositVisuals = (rebuildContours = true): void => {
+    const grid = getActiveDepositGrid();
+    terrain.updateIsopachTexture(grid);
+    if (rebuildContours) {
+      contours.update(grid, (x, z) => terrain.sampleSurfaceY(x, z));
+    }
+  };
+
+  const syncTimelineDurations = (): void => {
+    durations.eruptionDurationMin = Math.max(5, Math.min(720, durations.eruptionDurationMin));
+    durations.simulationDurationMin = Math.max(
+      durations.eruptionDurationMin,
+      Math.min(1440, durations.simulationDurationMin)
+    );
+
+    inputEruptionDur.value = String(Math.round(durations.eruptionDurationMin));
+    inputSimDur.value = String(Math.round(durations.simulationDurationMin));
+
+    scrubber.max = String(durations.simulationDurationMin);
+    elTimelineEndLabel.textContent = `T+${Math.round(durations.simulationDurationMin)} min`;
+
+    const cutoffPct = Math.min(
+      100,
+      Math.max(0, (durations.eruptionDurationMin / durations.simulationDurationMin) * 100)
+    );
+    elCutoffMarker.style.left = `${cutoffPct.toFixed(2)}%`;
+    elCutoffMarker.title = `Eruption ends at T+${Math.round(durations.eruptionDurationMin)} min`;
+
+    if (simulation.simMinutes > durations.simulationDurationMin) {
+      simulation.scrubTo(
+        durations.simulationDurationMin,
+        durations.simulationDurationMin,
+        resolveStateAt
+      );
+      refreshDepositVisuals(true);
+      simulation.depositDirty = false;
+    }
+  };
+
+  const renderSparkline = (currentMin: number): void => {
+    if (!loadedTimeSeries) return;
+    const ctx = sparklineCanvas.getContext('2d');
+    if (!ctx) return;
+
+    const w = sparklineCanvas.width;
+    const h = sparklineCanvas.height;
+    ctx.clearRect(0, 0, w, h);
+
+    // Subtle horizontal grid
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
+    ctx.lineWidth = 1;
+    for (let i = 1; i <= 2; i++) {
+      const y = (h * i) / 3;
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(w, y);
+      ctx.stroke();
+    }
+
+    const simMax = Math.max(1, durations.simulationDurationMin);
+    const samples = 96;
+    const hVals: number[] = [];
+    const merVals: number[] = [];
+    const wsVals: number[] = [];
+
+    for (let i = 0; i <= samples; i++) {
+      const t = (i / samples) * simMax;
+      const st = resolveStateAt(t);
+      hVals.push(st.params.columnHeightKm);
+      merVals.push(st.params.massEruptionRate);
+      wsVals.push(st.params.windSpeedMs);
+    }
+
+    const maxH = Math.max(5, ...hVals);
+    const maxMer = Math.max(1, ...merVals);
+    const maxWs = Math.max(10, ...wsVals);
+
+    const drawCurve = (vals: number[], maxV: number, color: string) => {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      for (let i = 0; i < vals.length; i++) {
+        const x = (i / (vals.length - 1)) * w;
+        const y = h - 5 - (vals[i] / maxV) * (h - 10);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    };
+
+    drawCurve(wsVals, maxWs, '#38bdf8');
+    drawCurve(merVals, maxMer, '#facc15');
+    drawCurve(hVals, maxH, '#f97316');
+
+    // Eruption end vertical dashed marker
+    const cutX = (Math.min(durations.eruptionDurationMin, simMax) / simMax) * w;
+    ctx.save();
+    ctx.setLineDash([3, 3]);
+    ctx.strokeStyle = 'rgba(249, 115, 22, 0.75)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(cutX, 0);
+    ctx.lineTo(cutX, h);
+    ctx.stroke();
+    ctx.restore();
+
+    // Current playhead vertical line
+    const playX = (Math.min(currentMin, simMax) / simMax) * w;
+    ctx.strokeStyle = '#f8fafc';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(playX, 0);
+    ctx.lineTo(playX, h);
+    ctx.stroke();
+  };
+
+  interface RangeBinding {
+    input: HTMLInputElement;
+    label: HTMLElement;
+    updateFromValue: (val: number) => void;
+    displayOnly: (val: number) => void;
+  }
+
+  const bindRange = (
+    inputId: string,
+    labelId: string,
+    format: (val: number) => string,
+    onUserChange: (val: number) => void
+  ): RangeBinding => {
+    const input = document.getElementById(inputId) as HTMLInputElement;
+    const label = document.getElementById(labelId)!;
+    const updateFromValue = (val: number) => {
+      input.value = String(val);
+      onUserChange(val);
+      label.textContent = format(val);
+    };
+    const displayOnly = (val: number) => {
+      input.value = String(val);
+      label.textContent = format(val);
+    };
+    input.addEventListener('input', () => {
+      const v = parseFloat(input.value);
+      onUserChange(v);
+      label.textContent = format(v);
+    });
+    return { input, label, updateFromValue, displayOnly };
+  };
+
+  const rangeColumnHeight = bindRange(
+    'param-column-height',
+    'val-column-height',
+    (v) => `${v.toFixed(1)} km`,
+    (v) => {
+      baseParams.columnHeightKm = v;
+      // Dragging column height directly switches to manual override cleanly
+      if (baseParams.coupledBuoyancy) {
+        baseParams.coupledBuoyancy = false;
+        toggleCoupledBuoyancy.checked = false;
+      }
+    }
+  );
+  // Logarithmic slider (log10 kg/s from 5.3 to 9.2 -> 2e5 to 1.6e9 kg/s)
+  const merInput = document.getElementById('param-mer') as HTMLInputElement;
+  const merLabel = document.getElementById('val-mer')!;
+  const rangeMer = {
+    input: merInput,
+    label: merLabel,
+    updateFromValue: (mer1e7: number) => {
+      baseParams.massEruptionRate = mer1e7;
+      const logVal = Math.log10(Math.max(1e5, mer1e7 * 1e7));
+      merInput.value = String(THREE.MathUtils.clamp(logVal, 5.3, 9.2));
+      merLabel.textContent = formatMerKgS(mer1e7);
+    },
+    displayOnly: (mer1e7: number) => {
+      const logVal = Math.log10(Math.max(1e5, mer1e7 * 1e7));
+      merInput.value = String(THREE.MathUtils.clamp(logVal, 5.3, 9.2));
+      merLabel.textContent = formatMerKgS(mer1e7);
+    },
+  };
+  merInput.addEventListener('input', () => {
+    const kgS = Math.pow(10, parseFloat(merInput.value));
+    baseParams.massEruptionRate = kgS / 1e7;
+    merLabel.textContent = formatMerKgS(baseParams.massEruptionRate);
+  });
+  const rangeMagmaTemp = bindRange(
+    'param-magma-temp',
+    'val-magma-temp',
+    (v) => `${Math.round(v)} °C`,
+    (v) => {
+      baseParams.magmaTempC = v;
+    }
+  );
+  const rangeGasPct = bindRange(
+    'param-gas-pct',
+    'val-gas-pct',
+    (v) => `${v.toFixed(1)} wt%`,
+    (v) => {
+      baseParams.gasMassFractionPct = v;
+    }
+  );
+  const rangePhi = bindRange(
+    'param-phi',
+    'val-phi',
+    (v) => `${v.toFixed(2)} Φ`,
+    (v) => {
+      baseParams.meanPhi = v;
+    }
+  );
+  const rangeWetAgg = bindRange(
+    'param-wet-agg',
+    'val-wet-agg',
+    (v) => `${Math.round(v)}%`,
+    (v) => {
+      baseParams.wetAggregationPct = v;
+    }
+  );
+  const rangeWindSpeed = bindRange(
+    'param-wind-speed',
+    'val-wind-speed',
+    (v) => `${Math.round(v)} m/s`,
+    (v) => {
+      baseParams.windSpeedMs = v;
+    }
+  );
+  const rangeWindDir = bindRange(
+    'param-wind-dir',
+    'val-wind-dir',
+    (v) => `${Math.round(v)}° ${compassLabel(v)}`,
+    (v) => {
+      baseParams.windDirectionDeg = v;
+    }
+  );
+  const rangeWindShear = bindRange(
+    'param-wind-shear',
+    'val-wind-shear',
+    (v) => `${v > 0 ? '+' : ''}${Math.round(v)}°`,
+    (v) => {
+      baseParams.windShearDeg = v;
+    }
+  );
+  const rangeDiffusion = bindRange(
+    'param-diffusion',
+    'val-diffusion',
+    (v) => `${Math.round(v).toLocaleString()} m²/s`,
+    (v) => {
+      baseParams.eddyDiffusivityM2S = v;
+    }
+  );
+
+  toggleCoupledBuoyancy.addEventListener('change', () => {
+    baseParams.coupledBuoyancy = toggleCoupledBuoyancy.checked;
+  });
+
+  bindRange(
+    'param-exag',
+    'val-exag',
+    (v) => `${v.toFixed(1)}×`,
+    (v) => {
+      terrain.setVerticalExaggeration(v);
+      simulation.syncTerrain();
+      const ventPos = terrain.getVentPosition();
+      ventLight.position.set(ventPos.x, ventPos.y + 1.4, ventPos.z);
+      contours.update(getActiveDepositGrid(), (x, z) => terrain.sampleSurfaceY(x, z));
+    }
+  );
+
+  // Manual Duration Inputs
+  inputEruptionDur.addEventListener('change', () => {
+    const val = Number(inputEruptionDur.value);
+    if (!Number.isFinite(val)) return;
+    durations.eruptionDurationMin = Math.max(5, Math.min(720, val));
+    if (durations.simulationDurationMin < durations.eruptionDurationMin) {
+      durations.simulationDurationMin = durations.eruptionDurationMin;
+    }
+    syncTimelineDurations();
+    if (!importedDeposit) {
+      simulation.scrubTo(
+        Math.min(simulation.simMinutes, durations.simulationDurationMin),
+        durations.simulationDurationMin,
+        resolveStateAt
+      );
+      refreshDepositVisuals(true);
+      simulation.depositDirty = false;
+    }
+  });
+
+  inputSimDur.addEventListener('change', () => {
+    const val = Number(inputSimDur.value);
+    if (!Number.isFinite(val)) return;
+    durations.simulationDurationMin = Math.max(10, Math.min(1440, val));
+    if (durations.eruptionDurationMin > durations.simulationDurationMin) {
+      durations.eruptionDurationMin = durations.simulationDurationMin;
+    }
+    syncTimelineDurations();
+  });
+
+  // Time-Variable Forcing Schedule handlers
+  const clearTimeSeries = (): void => {
+    loadedTimeSeries = null;
+    btnClearTimeSeries.classList.add('hidden');
+    elSparklineBox.classList.add('hidden');
+    elTimeSeriesStatus.className = 'import-status';
+    elTimeSeriesStatus.textContent =
+      'Manual mode · Load CSV/JSON with timestamps, MER, height, wind & d/dt rates.';
+
+    // Restore manual baseParams onto slider displays
+    rangeColumnHeight.displayOnly(baseParams.columnHeightKm);
+    rangeMer.displayOnly(baseParams.massEruptionRate);
+    rangeMagmaTemp.displayOnly(baseParams.magmaTempC);
+    rangeGasPct.displayOnly(baseParams.gasMassFractionPct);
+    rangePhi.displayOnly(baseParams.meanPhi);
+    rangeWetAgg.displayOnly(baseParams.wetAggregationPct);
+    rangeWindSpeed.displayOnly(baseParams.windSpeedMs);
+    rangeWindDir.displayOnly(baseParams.windDirectionDeg);
+    rangeWindShear.displayOnly(baseParams.windShearDeg);
+    rangeDiffusion.displayOnly(baseParams.eddyDiffusivityM2S);
+  };
+
+  const handleImportTimeSeries = async (file: File): Promise<void> => {
+    try {
+      elTimeSeriesStatus.className = 'import-status';
+      elTimeSeriesStatus.textContent = `Parsing ${file.name}…`;
+      const ts = await parseTimeSeriesFile(file);
+      loadedTimeSeries = ts;
+
+      // Auto-sync simulation & eruption duration to match the loaded schedule
+      durations.simulationDurationMin = Math.max(10, Math.min(1440, ts.durationMin));
+      durations.eruptionDurationMin = Math.max(
+        5,
+        Math.min(durations.simulationDurationMin, ts.detectedEruptionEndMin)
+      );
+      syncTimelineDurations();
+
+      if (importedDeposit) {
+        clearImportedDeposit();
+      }
+
+      btnClearTimeSeries.classList.remove('hidden');
+      elSparklineBox.classList.remove('hidden');
+      elTimeSeriesStatus.className = 'import-status active';
+      elTimeSeriesStatus.textContent = `Active: ${ts.fileName} (${ts.keyframes.length} timestamps · ${ts.activeFields.join(', ')})`;
+
+      // Restart from T=0 (or pre-warm a tiny step so plume starts immediately)
+      simulation.scrubTo(Math.min(12, durations.simulationDurationMin * 0.15), durations.simulationDurationMin, resolveStateAt);
+      refreshDepositVisuals(true);
+      simulation.depositDirty = false;
+      renderSparkline(simulation.simMinutes);
+      isPlaying = true;
+      btnPlay.textContent = 'Pause';
+    } catch (err) {
+      elTimeSeriesStatus.className = 'import-status error';
+      elTimeSeriesStatus.textContent =
+        err instanceof Error ? err.message : 'Failed to parse time-variable file.';
+    }
+  };
+
+  btnImportTimeSeries.addEventListener('click', () => {
+    timeSeriesInput.value = '';
+    timeSeriesInput.click();
+  });
+
+  timeSeriesInput.addEventListener('change', () => {
+    const f = timeSeriesInput.files?.[0];
+    if (f) void handleImportTimeSeries(f);
+  });
+
+  selectTimeInterp.addEventListener('change', () => {
+    timeInterpMode = selectTimeInterp.value as TimeInterpMode;
+    if (loadedTimeSeries && !importedDeposit) {
+      simulation.scrubTo(simulation.simMinutes, durations.simulationDurationMin, resolveStateAt);
+      refreshDepositVisuals(true);
+      simulation.depositDirty = false;
+      renderSparkline(simulation.simMinutes);
+    }
+  });
+
+  btnSampleTimeSeries.addEventListener('click', () => {
+    const csv = buildSampleTimeSeriesCsv(activePreset, durations);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `tephraph_${activePreset.id}_schedule.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  });
+
+  btnClearTimeSeries.addEventListener('click', () => {
+    clearTimeSeries();
+    if (!importedDeposit) {
+      simulation.scrubTo(simulation.simMinutes, durations.simulationDurationMin, resolveStateAt);
+      refreshDepositVisuals(true);
+      simulation.depositDirty = false;
+    }
+  });
+
+  // Deposit contour import/export handlers
+  const clearImportedDeposit = (): void => {
+    importedDeposit = null;
+    btnClearImport.classList.add('hidden');
+    elImportStatus.className = 'import-status';
+    elImportStatus.textContent =
+      'Drop or import CSV / Tephra2 / .asc / GeoJSON to render 3D contour map.';
+    simulation.points.visible = true;
+    refreshDepositVisuals(true);
+  };
+
+  const handleImportDepositFile = async (file: File): Promise<void> => {
+    try {
+      elImportStatus.className = 'import-status';
+      elImportStatus.textContent = `Parsing ${file.name}…`;
+      const unit = selectImportUnit.value as DepositValueUnit;
+      const result = await parseDepositFile(file, activePreset, unit);
+
+      if (result.inBoundsCount === 0 || result.maxDepositKgM2 <= 0) {
+        throw new Error(
+          `Parsed ${result.sampleCount} samples, but none fell within the 120 km window around ${activePreset.name}.`
+        );
+      }
+
+      importedDeposit = result;
+      isPlaying = false;
+      btnPlay.textContent = 'Play';
+      simulation.points.visible = false;
+
+      display.showIsopach = true;
+      display.showContours = true;
+      toggleIsopach.checked = true;
+      toggleContours.checked = true;
+      terrain.isopachMesh.visible = true;
+      contours.group.visible = true;
+
+      refreshDepositVisuals(true);
+
+      btnClearImport.classList.remove('hidden');
+      elImportStatus.className = 'import-status active';
+      elImportStatus.textContent = `Imported ${result.fileName} (${result.format}, ${result.unitUsed}) · ${result.inBoundsCount.toLocaleString()} pts · Max ${result.maxDepositKgM2.toFixed(1)} kg/m²`;
+    } catch (err) {
+      elImportStatus.className = 'import-status error';
+      elImportStatus.textContent =
+        err instanceof Error ? err.message : 'Failed to parse deposit file.';
+    }
+  };
+
+  btnImportDeposit.addEventListener('click', () => {
+    fileInput.value = '';
+    fileInput.click();
+  });
+
+  fileInput.addEventListener('change', () => {
+    const file = fileInput.files?.[0];
+    if (file) void handleImportDepositFile(file);
+  });
+
+  btnClearImport.addEventListener('click', () => {
+    clearImportedDeposit();
+    isPlaying = true;
+    btnPlay.textContent = 'Pause';
+  });
+
+  // 3-Act Simulation Video Recorder (FFmpeg 1080p/4K MP4 + Raw 720p WebM fallback)
+  const videoRecorder = new SimulationVideoRecorder({
+    onPhaseChange: (phase: VideoPhase, statusText: string) => {
+      if (phase === 'idle') {
+        elRecPill.classList.add('hidden');
+        canvas.classList.remove('recording-active');
+        btnRecordVideo.classList.remove('recording');
+        btnRecordVideo.disabled = false;
+        selectVideoMode.disabled = false;
+        btnRecordVideo.textContent = '● Record Video';
+      } else if (phase === 'recording') {
+        elRecPill.classList.remove('hidden');
+        canvas.classList.add('recording-active');
+        hideHoverInspector();
+        btnRecordVideo.classList.add('recording');
+        btnRecordVideo.disabled = false;
+        selectVideoMode.disabled = true;
+        btnRecordVideo.textContent = '■ Finish & Run Outro';
+        elImportStatus.className = 'import-status active';
+        elImportStatus.textContent = statusText;
+      } else {
+        elRecPill.classList.remove('hidden');
+        canvas.classList.add('recording-active');
+        hideHoverInspector();
+        btnRecordVideo.classList.add('recording');
+        btnRecordVideo.disabled = true;
+        selectVideoMode.disabled = true;
+        btnRecordVideo.textContent = statusText;
+        elImportStatus.className = 'import-status active';
+        elImportStatus.textContent = statusText;
+      }
+    },
+    onFinished: (fileName: string) => {
+      elImportStatus.className = 'import-status active';
+      elImportStatus.textContent = `Saved video: ${fileName}`;
+    },
+    onError: (msg: string) => {
+      elImportStatus.className = 'import-status error';
+      elImportStatus.textContent = msg;
+    },
+  });
+
+  // Auto-detect FFmpeg Vite server availability; fall back gracefully to Raw 720p on static hosts
+  void SimulationVideoRecorder.checkFfmpegAvailable().then((available) => {
+    if (!available) {
+      selectVideoMode.value = 'raw-720p';
+    }
+  });
+
+  const triggerVideoOutro = (): void => {
+    if (videoRecorder.phase !== 'recording') return;
+    refreshDepositVisuals(true);
+    simulation.depositDirty = false;
+    const stats = simulation.getStats();
+    const effectiveStats = importedDeposit
+      ? { ...stats, maxThicknessCm: importedDeposit.maxDepositKgM2 / 10 }
+      : stats;
+    const currentParams = resolveStateAt(stats.simMinutes).params;
+    videoRecorder.beginOutro(
+      camera,
+      controls,
+      terrain,
+      getActiveDepositGrid(),
+      activePreset,
+      currentParams,
+      effectiveStats,
+      formatSimTime(stats.simMinutes),
+      importedDeposit?.fileName ?? null
+    );
+  };
+
+  btnRecordVideo.addEventListener('click', () => {
+    if (videoRecorder.phase === 'recording') {
+      isPlaying = false;
+      btnPlay.textContent = 'Play';
+      triggerVideoOutro();
+      return;
+    }
+    if (videoRecorder.phase !== 'idle') return;
+
+    if (!importedDeposit && simulation.simMinutes >= durations.simulationDurationMin) {
+      simulation.reset();
+      refreshDepositVisuals(true);
+      simulation.depositDirty = false;
+    }
+
+    const mode = selectVideoMode.value as VideoExportMode;
+    btnRecordVideo.disabled = true;
+    void videoRecorder
+      .start(activePreset, mode, renderer, camera, (dpr) => simulation.setPixelRatio(dpr))
+      .then((started) => {
+        if (started && !importedDeposit) {
+          isPlaying = true;
+          btnPlay.textContent = 'Pause';
+        } else if (!started) {
+          btnRecordVideo.disabled = false;
+        }
+      });
+  });
+
+  btnExportPhoto.addEventListener('click', () => {
+    const stats = simulation.getStats();
+    const effectiveStats = importedDeposit
+      ? { ...stats, maxThicknessCm: importedDeposit.maxDepositKgM2 / 10 }
+      : stats;
+    const currentParams = resolveStateAt(stats.simMinutes).params;
+    export3DPhotoPng(
+      renderer,
+      scene,
+      camera,
+      activePreset,
+      currentParams,
+      effectiveStats,
+      formatSimTime(stats.simMinutes),
+      importedDeposit?.fileName ?? null
+    );
+  });
+
+  btnExportRaster.addEventListener('click', () => {
+    const stats = simulation.getStats();
+    const effectiveStats = importedDeposit
+      ? { ...stats, maxThicknessCm: importedDeposit.maxDepositKgM2 / 10 }
+      : stats;
+    const currentParams = resolveStateAt(stats.simMinutes).params;
+    exportTopDownRasterMapPng(
+      terrain,
+      getActiveDepositGrid(),
+      activePreset,
+      currentParams,
+      effectiveStats,
+      formatSimTime(stats.simMinutes),
+      importedDeposit?.fileName ?? null
+    );
+  });
+
+  btnExportCsv.addEventListener('click', () => {
+    const csv = exportDepositGridToCsv(getActiveDepositGrid(), activePreset);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `tephraph_${activePreset.id}_deposit.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  });
+
+  // Smart drag-and-drop: auto-routes time-series schedules vs deposit contour files
+  let dragDepth = 0;
+  window.addEventListener('dragenter', (e) => {
+    e.preventDefault();
+    dragDepth++;
+    elDropOverlay.classList.remove('hidden');
+  });
+  window.addEventListener('dragover', (e) => {
+    e.preventDefault();
+  });
+  window.addEventListener('dragleave', (e) => {
+    e.preventDefault();
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) elDropOverlay.classList.add('hidden');
+  });
+  window.addEventListener('drop', async (e) => {
+    e.preventDefault();
+    dragDepth = 0;
+    elDropOverlay.classList.add('hidden');
+    const file = e.dataTransfer?.files?.[0];
+    if (!file) return;
+
+    const preview = (await file.slice(0, 600).text()).toLowerCase();
+    const looksLikeTimeSeries =
+      (preview.includes('time_min') ||
+        preview.includes('timestamp') ||
+        preview.includes('column_height') ||
+        preview.includes('wind_speed') ||
+        preview.includes('eruption_rate')) &&
+      !preview.includes('"featurecollection"') &&
+      !preview.includes('ncols');
+
+    if (looksLikeTimeSeries) {
+      void handleImportTimeSeries(file);
+    } else {
+      void handleImportDepositFile(file);
+    }
+  });
+
+  // Live hover-to-inspect raycaster
+  const raycaster = new THREE.Raycaster();
+  const pointerNdc = new THREE.Vector2();
+  let isPointerDragging = false;
+  let pointerInsideCanvas = false;
+  let lastPointerClientX = 0;
+  let lastPointerClientY = 0;
+
+  const hideHoverInspector = (): void => {
+    elHoverBox.classList.add('hidden');
+    hoverMarker.visible = false;
+  };
+
+  const updateHoverInspection = (): void => {
+    if (!pointerInsideCanvas || isPointerDragging || videoRecorder.isActive()) {
+      hideHoverInspector();
+      return;
+    }
+
+    raycaster.setFromCamera(pointerNdc, camera);
+    const hits = raycaster.intersectObjects([terrain.terrainMesh, terrain.waterMesh], false);
+    if (hits.length === 0) {
+      hideHoverInspector();
+      return;
+    }
+
+    const pt = hits[0].point;
+    const xKm = pt.x;
+    const zKm = pt.z;
+    const surfaceY = terrain.sampleSurfaceY(xKm, zKm);
+    const elevM = terrain.sampleElevationMeters(xKm, zKm);
+    const [lat, lon] = worldKmToLatLon(xKm, zKm, activePreset);
+
+    const distKm = Math.hypot(xKm, zKm);
+    const bearingDeg = ((Math.atan2(xKm, -zKm) * 180) / Math.PI + 360) % 360;
+
+    const depositKgM2 = sampleDepositGrid(getActiveDepositGrid(), xKm, zKm);
+    const thicknessMm = depositKgM2;
+    const thicknessText =
+      thicknessMm >= 10
+        ? `${(thicknessMm / 10).toFixed(2)} cm`
+        : `${thicknessMm.toFixed(2)} mm`;
+
+    const hazard = classifyAshfallHazard(depositKgM2);
+
+    hoverMarker.visible = true;
+    hoverMarker.position.set(xKm, surfaceY + 0.18, zKm);
+    hoverRingMat.color.setHex(depositKgM2 >= 10 ? 0xf97316 : 0x38bdf8);
+
+    elInspectCoords.textContent = `${lat.toFixed(4)}° N, ${lon.toFixed(4)}° E`;
+    elInspectSource.textContent = importedDeposit ? 'IMPORTED' : 'SIMULATION';
+    elInspectSource.className = importedDeposit
+      ? 'inspector-source imported'
+      : 'inspector-source';
+    elInspectDist.textContent =
+      distKm < 0.2 ? 'Vent Summit' : `${distKm.toFixed(1)} km ${compassLabel(bearingDeg)}`;
+    elInspectElev.textContent =
+      elevM >= 0 ? `+${Math.round(elevM).toLocaleString()} m ASL` : `${Math.round(elevM).toLocaleString()} m (Sea)`;
+    elInspectLoad.textContent = `${depositKgM2.toFixed(2)} kg/m²`;
+    elInspectThick.textContent = thicknessText;
+    elInspectHazard.textContent = hazard.label;
+    elInspectHazard.className = hazard.cls ? `inspector-hazard ${hazard.cls}` : 'inspector-hazard';
+
+    elHoverBox.classList.remove('hidden');
+
+    const pad = 16;
+    const boxW = elHoverBox.offsetWidth || 230;
+    const boxH = elHoverBox.offsetHeight || 140;
+    let left = lastPointerClientX + 18;
+    let top = lastPointerClientY + 18;
+    if (left + boxW + pad > window.innerWidth) left = lastPointerClientX - boxW - 18;
+    if (top + boxH + pad > window.innerHeight) top = lastPointerClientY - boxH - 18;
+    elHoverBox.style.transform = `translate3d(${Math.max(pad, left)}px, ${Math.max(pad, top)}px, 0)`;
+  };
+
+  canvas.addEventListener('pointerdown', () => {
+    isPointerDragging = true;
+    hideHoverInspector();
+  });
+  window.addEventListener('pointerup', () => {
+    isPointerDragging = false;
+  });
+  canvas.addEventListener('pointerleave', () => {
+    pointerInsideCanvas = false;
+    hideHoverInspector();
+  });
+  canvas.addEventListener('pointermove', (e) => {
+    const rect = canvas.getBoundingClientRect();
+    pointerInsideCanvas = true;
+    lastPointerClientX = e.clientX;
+    lastPointerClientY = e.clientY;
+    pointerNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+    pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+    updateHoverInspection();
+  });
+
+  const applyVolcanoPreset = async (preset: VolcanoPreset, autoStart = false): Promise<void> => {
+    const token = ++presetRequestToken;
+    activePreset = preset;
+    selectPreset.value = preset.id;
+
+    if (importedDeposit) {
+      clearImportedDeposit();
+    }
+
+    elProvince.textContent = preset.province;
+    elElev.textContent = `${preset.elevationM.toLocaleString()} m`;
+    elCoords.textContent = `${preset.coordinates} · ${preset.volcanoType}`;
+    elScenario.textContent = preset.scenarioTitle;
+    elSummary.textContent = preset.scenarioSummary;
+    elDemBadge.textContent = 'DEM: Loading GEBCO 15″ tile…';
+    elDemBadge.classList.remove('fallback');
+
+    baseParams.coupledBuoyancy = preset.params.coupledBuoyancy;
+    toggleCoupledBuoyancy.checked = preset.params.coupledBuoyancy;
+    rangeColumnHeight.displayOnly(preset.params.columnHeightKm);
+    baseParams.columnHeightKm = preset.params.columnHeightKm;
+    rangeMer.updateFromValue(preset.params.massEruptionRate);
+    rangeMagmaTemp.updateFromValue(preset.params.magmaTempC);
+    rangeGasPct.updateFromValue(preset.params.gasMassFractionPct);
+    rangePhi.updateFromValue(preset.params.meanPhi);
+    rangeWetAgg.updateFromValue(preset.params.wetAggregationPct);
+    rangeWindSpeed.updateFromValue(preset.params.windSpeedMs);
+    rangeWindDir.updateFromValue(preset.params.windDirectionDeg);
+    rangeWindShear.updateFromValue(preset.params.windShearDeg);
+    rangeDiffusion.updateFromValue(preset.params.eddyDiffusivityM2S);
+
+    const demTile = await demStore.loadTile(preset.id);
+    if (token !== presetRequestToken) return;
+
+    if (demTile) {
+      elDemBadge.textContent = `DEM: GEBCO ${demTile.resolutionArcSec}″ (${demTile.gridSize}×${demTile.gridSize} real topo)`;
+      elDemBadge.classList.remove('fallback');
+    } else {
+      elDemBadge.textContent = 'DEM: Procedural fallback';
+      elDemBadge.classList.add('fallback');
+    }
+
+    terrain.applyPreset(preset, demTile);
+    terrain.landmarksGroup.visible = display.showLandmarks;
+
+    const ventPos = terrain.getVentPosition();
+    ventLight.position.set(ventPos.x, ventPos.y + 1.4, ventPos.z);
+
+    camera.position.set(...preset.defaultCameraPos);
+    controls.target.set(...preset.defaultTarget);
+    controls.update();
+
+    simulation.syncTerrain();
+    simulation.scrubTo(0, durations.simulationDurationMin, resolveStateAt);
+    refreshDepositVisuals(true);
+    simulation.depositDirty = false;
+    isPlaying = autoStart;
+    btnPlay.textContent = isPlaying ? 'Pause' : 'Play';
+  };
+
+  selectPreset.addEventListener('change', () => {
+    void applyVolcanoPreset(getVolcanoPresetById(selectPreset.value), false);
+  });
+
+  const toggleIsopach = document.getElementById('toggle-isopach') as HTMLInputElement;
+  toggleIsopach.addEventListener('change', () => {
+    display.showIsopach = toggleIsopach.checked;
+    terrain.isopachMesh.visible = display.showIsopach;
+  });
+
+  const toggleContours = document.getElementById('toggle-contours') as HTMLInputElement;
+  toggleContours.addEventListener('change', () => {
+    display.showContours = toggleContours.checked;
+    contours.group.visible = display.showContours;
+    if (display.showContours) {
+      contours.update(getActiveDepositGrid(), (x, z) => terrain.sampleSurfaceY(x, z));
+    }
+  });
+
+  const toggleWind = document.getElementById('toggle-wind-vectors') as HTMLInputElement;
+  toggleWind.addEventListener('change', () => {
+    display.showWindVectors = toggleWind.checked;
+    windViz.group.visible = display.showWindVectors;
+  });
+
+  const toggleLandmarks = document.getElementById('toggle-landmarks') as HTMLInputElement;
+  toggleLandmarks.addEventListener('change', () => {
+    display.showLandmarks = toggleLandmarks.checked;
+    terrain.landmarksGroup.visible = display.showLandmarks;
+  });
+
+  const toggleWireframe = document.getElementById('toggle-wireframe') as HTMLInputElement;
+  toggleWireframe.addEventListener('change', () => {
+    display.showWireframe = toggleWireframe.checked;
+    terrain.wireframeMesh.visible = display.showWireframe;
+  });
+
+  const toggleAutoOrbit = document.getElementById('toggle-auto-orbit') as HTMLInputElement;
+  toggleAutoOrbit.addEventListener('change', () => {
+    controls.autoRotate = toggleAutoOrbit.checked;
+  });
+
+  btnPlay.addEventListener('click', () => {
+    if (importedDeposit) {
+      clearImportedDeposit();
+    }
+    if (simulation.simMinutes >= durations.simulationDurationMin) {
+      simulation.reset();
+    }
+    isPlaying = !isPlaying;
+    btnPlay.textContent = isPlaying ? 'Pause' : 'Play';
+  });
+
+  selectSpeed.addEventListener('change', () => {
+    playbackSpeed = parseFloat(selectSpeed.value);
+  });
+
+  scrubber.addEventListener('input', () => {
+    if (importedDeposit) {
+      clearImportedDeposit();
+    }
+    const targetMin = parseFloat(scrubber.value);
+    simulation.scrubTo(targetMin, durations.simulationDurationMin, resolveStateAt);
+    refreshDepositVisuals(true);
+    simulation.depositDirty = false;
+    renderSparkline(simulation.simMinutes);
+  });
+
+  btnReset.addEventListener('click', () => {
+    if (importedDeposit) {
+      clearImportedDeposit();
+    }
+    simulation.reset();
+    refreshDepositVisuals(true);
+    simulation.depositDirty = false;
+    isPlaying = true;
+    btnPlay.textContent = 'Pause';
+  });
+
+  btnCamera.addEventListener('click', () => {
+    camera.position.set(...activePreset.defaultCameraPos);
+    controls.target.set(...activePreset.defaultTarget);
+    controls.update();
+  });
+
+  btnTogglePanel.addEventListener('click', () => {
+    const collapsed = panelBody.classList.toggle('collapsed');
+    btnTogglePanel.textContent = collapsed ? '+' : '−';
+  });
+
+  syncTimelineDurations();
+  void applyVolcanoPreset(activePreset, false);
+
+  window.addEventListener('resize', () => {
+    const dpr = Math.min(window.devicePixelRatio, 2);
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setPixelRatio(dpr);
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    simulation.setPixelRatio(dpr);
+  });
+
+  const clock = new THREE.Clock();
+  let hudAccum = 0;
+  let contourAccum = 0;
+
+  function animate(): void {
+    requestAnimationFrame(animate);
+    const dtSec = Math.min(clock.getDelta(), 0.05);
+    const elapsedSec = clock.elapsedTime;
+
+    if (isPlaying && !importedDeposit && !videoRecorder.isBackpressured()) {
+      simulation.step(
+        dtSec * BASE_SIM_MINUTES_PER_SEC * playbackSpeed,
+        durations.simulationDurationMin,
+        resolveStateAt
+      );
+      if (simulation.simMinutes >= durations.simulationDurationMin) {
+        isPlaying = false;
+        btnPlay.textContent = 'Replay';
+        if (videoRecorder.phase === 'recording') {
+          triggerVideoOutro();
+        }
+      }
+    }
+
+    contourAccum += dtSec;
+    if (!importedDeposit && simulation.depositDirty) {
+      terrain.updateIsopachTexture(simulation.depositGrid);
+      simulation.depositDirty = false;
+      if (display.showContours && contourAccum >= 0.3) {
+        contours.update(simulation.depositGrid, (x, z) => terrain.sampleSurfaceY(x, z));
+        contourAccum = 0;
+      }
+    }
+
+    const currentState = resolveStateAt(simulation.simMinutes);
+    const intensity = importedDeposit ? 0.2 : currentState.intensity;
+    terrain.updateVentPulse(elapsedSec, intensity);
+    ventLight.intensity = 1.0 + 3.2 * intensity;
+
+    windViz.update(
+      simulation.simMinutes,
+      currentState.params,
+      !currentState.isTimeSeriesDriven
+    );
+    if (videoRecorder.phase === 'idle' || videoRecorder.phase === 'recording') {
+      controls.update();
+    }
+    renderer.render(scene, camera);
+
+    if (videoRecorder.isActive() && !videoRecorder.isBackpressured()) {
+      const recStats = simulation.getStats();
+      const effectiveRecStats = importedDeposit
+        ? { ...recStats, maxThicknessCm: importedDeposit.maxDepositKgM2 / 10 }
+        : recStats;
+      videoRecorder.captureFrame(
+        dtSec,
+        renderer,
+        scene,
+        camera,
+        controls,
+        activePreset,
+        effectiveRecStats,
+        formatSimTime(recStats.simMinutes),
+        (dpr) => simulation.setPixelRatio(dpr)
+      );
+
+      const recSec = Math.floor(videoRecorder.getElapsedRecordSeconds());
+      const mm = String(Math.floor(recSec / 60)).padStart(2, '0');
+      const ss = String(recSec % 60).padStart(2, '0');
+      elRecLabel.textContent =
+        videoRecorder.phase === 'recording'
+          ? `REC ${mm}:${ss}`
+          : videoRecorder.phase === 'outro-pan'
+            ? `OUTRO PAN ${mm}:${ss}`
+            : videoRecorder.phase === 'outro-snapshot'
+              ? `SNAPSHOT ${mm}:${ss}`
+              : videoRecorder.phase === 'encoding'
+                ? `ENCODING MP4…`
+                : `TITLE ${mm}:${ss}`;
+    }
+
+    hudAccum += dtSec;
+    if (hudAccum >= 0.08) {
+      hudAccum = 0;
+      const stats = simulation.getStats();
+      elStatTime.textContent = importedDeposit ? 'IMPORTED' : formatSimTime(stats.simMinutes);
+      elStatActive.textContent = importedDeposit ? '—' : stats.activeParticles.toLocaleString();
+      elStatDeposited.textContent = importedDeposit
+        ? importedDeposit.inBoundsCount.toLocaleString()
+        : stats.depositedParticles.toLocaleString();
+      const maxThicknessCm = importedDeposit
+        ? importedDeposit.maxDepositKgM2 / 10
+        : stats.maxThicknessCm;
+      elStatThickness.textContent = `${maxThicknessCm.toFixed(1)} cm`;
+      elPhase.textContent = importedDeposit
+        ? `${activePreset.name} — Imported Deposit Contour Map (${importedDeposit.fileName})`
+        : `${activePreset.name} — ${stats.phaseLabel}`;
+      scrubber.value = stats.simMinutes.toFixed(1);
+
+      // Live hot-gas buoyancy & mass-conservation telemetry
+      const depPct =
+        stats.eruptedMassKg > 0
+          ? Math.min(100, (stats.depositedMassKg / stats.eruptedMassKg) * 100)
+          : 0;
+      elPhysicsTelemetry.classList.toggle('collapse', stats.isCollapsing);
+      elPhysLnb.textContent = stats.isCollapsing
+        ? `PDC COLLAPSE (${stats.solvedTopKmASL.toFixed(1)} km)`
+        : `${stats.solvedTopKmASL.toFixed(1)} km / ${stats.solvedLnbKmASL.toFixed(1)} km`;
+      elPhysRho.textContent = `${stats.ventAirDensityKgM3.toFixed(2)} kg/m³`;
+      elPhysMass.textContent =
+        stats.eruptedMassKg > 0
+          ? `${(stats.eruptedMassKg / 1e9).toFixed(1)} Mt (${depPct.toFixed(0)}% dep)`
+          : '0.0 Mt';
+
+      if (baseParams.coupledBuoyancy && !loadedTimeSeries) {
+        const solvedAboveVent = Math.max(
+          0.5,
+          stats.solvedTopKmASL - terrain.getVentElevationKmASL()
+        );
+        rangeColumnHeight.displayOnly(solvedAboveVent);
+      }
+
+      // Update live time-series readout, slider displays, and sparkline playhead
+      if (loadedTimeSeries && !importedDeposit) {
+        const p = currentState.params;
+        const r = currentState.rates;
+        rangeColumnHeight.displayOnly(p.columnHeightKm);
+        rangeMer.displayOnly(p.massEruptionRate);
+        rangeMagmaTemp.displayOnly(p.magmaTempC);
+        rangeGasPct.displayOnly(p.gasMassFractionPct);
+        rangePhi.displayOnly(p.meanPhi);
+        rangeWetAgg.displayOnly(p.wetAggregationPct);
+        rangeWindSpeed.displayOnly(p.windSpeedMs);
+        rangeWindDir.displayOnly(p.windDirectionDeg);
+        rangeWindShear.displayOnly(p.windShearDeg);
+        rangeDiffusion.displayOnly(p.eddyDiffusivityM2S);
+
+        elRateH.textContent = `${formatSigned(r.dColumnHeightKmPerMin, 2)} km/m`;
+        elRateMer.textContent = `${formatSigned(r.dMerPerMin, 3)} /m`;
+        elRateWs.textContent = `${formatSigned(r.dWindSpeedMsPerMin, 2)} m/s·m`;
+        elRateWd.textContent = `${formatSigned(r.dWindDirDegPerMin, 2)} °/m`;
+        renderSparkline(simulation.simMinutes);
+      }
+
+      if (pointerInsideCanvas && !isPointerDragging && !importedDeposit) {
+        updateHoverInspection();
+      }
+    }
+  }
+
+  animate();
+}
+
+main();

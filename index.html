@@ -1,0 +1,345 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>TephraPH WebGL — Philippine Volcanic Tephra Dispersion Simulator</title>
+  </head>
+  <body>
+    <div id="app">
+      <canvas id="webgl-canvas"></canvas>
+
+      <div class="hover-inspector hidden" id="hover-inspector" aria-live="polite">
+        <div class="inspector-header">
+          <span class="inspector-title" id="inspect-coords">13.2570° N, 123.6850° E</span>
+          <span class="inspector-source" id="inspect-source">SIMULATION</span>
+        </div>
+        <div class="inspector-grid">
+          <div class="inspector-row">
+            <span>From Vent</span>
+            <strong id="inspect-dist">0.0 km</strong>
+          </div>
+          <div class="inspector-row">
+            <span>Elevation</span>
+            <strong id="inspect-elev">0 m</strong>
+          </div>
+          <div class="inspector-row">
+            <span>Deposit Load</span>
+            <strong id="inspect-load">0.00 kg/m²</strong>
+          </div>
+          <div class="inspector-row">
+            <span>Est. Thickness</span>
+            <strong id="inspect-thick">0.0 mm</strong>
+          </div>
+        </div>
+        <div class="inspector-hazard" id="inspect-hazard">No measurable ashfall</div>
+      </div>
+
+      <div class="drop-overlay hidden" id="drop-overlay">
+        <div class="drop-overlay-box">
+          <strong>Drop Deposit Contour or Time-Variable Schedule File</strong>
+          <span>Auto-detects Time-Series (.csv, .json) or Deposit Map (.csv, .txt, .asc, .geojson)</span>
+        </div>
+      </div>
+
+      <header class="hud-header">
+        <div class="brand">
+          <span class="brand-dot"></span>
+          <div>
+            <h1>TephraPH <span class="accent">WebGL</span></h1>
+            <p class="subtitle">4D Philippine Volcanic Plume &amp; Tephra Fallout Model</p>
+          </div>
+          <div class="rec-pill hidden" id="rec-pill">
+            <span class="rec-dot"></span>
+            <span id="rec-label">REC 00:00</span>
+          </div>
+        </div>
+        <div class="telemetry-strip">
+          <div class="metric">
+            <span class="metric-label">SIM TIME</span>
+            <span class="metric-value" id="stat-time">00:00:00</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">ACTIVE CLASTS</span>
+            <span class="metric-value" id="stat-active">0</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">DEPOSITED</span>
+            <span class="metric-value" id="stat-deposited">0</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">MAX THICKNESS</span>
+            <span class="metric-value" id="stat-thickness">0.0 cm</span>
+          </div>
+        </div>
+      </header>
+
+      <aside class="control-panel" id="control-panel">
+        <div class="panel-header">
+          <h2>Eruption &amp; Wind Parameters</h2>
+          <button id="btn-toggle-panel" class="icon-btn" title="Collapse panel">−</button>
+        </div>
+
+        <div class="panel-body" id="panel-body">
+          <section class="control-group preset-group">
+            <h3>Philippine Active Volcanoes</h3>
+            <select id="volcano-preset" class="preset-select" aria-label="Select Philippine volcano preset"></select>
+            <div class="volcano-card" id="volcano-card">
+              <div class="volcano-meta">
+                <span id="volcano-province">Albay, Bicol Region</span>
+                <span id="volcano-elev">2,462 m</span>
+              </div>
+              <div class="volcano-coords" id="volcano-coords">13.257° N, 123.685° E · Symmetrical Stratovolcano</div>
+              <div class="dem-badge" id="dem-badge">DEM: Loading GEBCO 15″ tile…</div>
+              <div class="volcano-scenario" id="volcano-scenario">2018-Style Vulcanian–Subplinian Eruption</div>
+              <p class="volcano-summary" id="volcano-summary"></p>
+            </div>
+          </section>
+
+          <section class="control-group timing-group">
+            <h3>Simulation Timing &amp; Schedule</h3>
+            <div class="duration-grid">
+              <label class="num-field">
+                <span>Eruption (min)</span>
+                <input type="number" id="param-eruption-dur" min="5" max="720" step="5" value="120" />
+              </label>
+              <label class="num-field">
+                <span>Simulation (min)</span>
+                <input type="number" id="param-sim-dur" min="10" max="1440" step="5" value="180" />
+              </label>
+            </div>
+
+            <div class="import-controls">
+              <input
+                type="file"
+                id="timeseries-file-input"
+                accept=".csv,.tsv,.txt,.dat,.json"
+                hidden
+              />
+              <button id="btn-import-timeseries" class="btn accent-outline" type="button">
+                Load Time File…
+              </button>
+              <select id="timeseries-interp" class="unit-select" title="Time interpolation mode">
+                <option value="hermite" selected>Hermite (d/dt)</option>
+                <option value="linear">Linear</option>
+                <option value="step">Step</option>
+              </select>
+            </div>
+
+            <div class="import-secondary-actions">
+              <button id="btn-sample-timeseries" class="btn secondary small" type="button">
+                Sample CSV
+              </button>
+              <button id="btn-clear-timeseries" class="btn secondary small hidden" type="button">
+                Clear Schedule
+              </button>
+            </div>
+
+            <div class="import-status" id="timeseries-status">
+              Manual mode · Load CSV/JSON with timestamps, MER, height, wind &amp; d/dt rates.
+            </div>
+
+            <div class="sparkline-box hidden" id="sparkline-box">
+              <canvas id="timeseries-sparkline" width="268" height="72"></canvas>
+              <div class="sparkline-legend">
+                <span class="leg-h">Height</span>
+                <span class="leg-mer">MER</span>
+                <span class="leg-wind">Wind</span>
+              </div>
+              <div class="rates-grid">
+                <div><span>dH/dt</span><strong id="rate-h">0.00 km/m</strong></div>
+                <div><span>dMER/dt</span><strong id="rate-mer">0.00 /m</strong></div>
+                <div><span>dWind/dt</span><strong id="rate-ws">0.00 m/s·m</strong></div>
+                <div><span>dDir/dt</span><strong id="rate-wd">0.00 °/m</strong></div>
+              </div>
+            </div>
+          </section>
+
+          <section class="control-group">
+            <h3>Eruption Source &amp; Hot-Gas Physics</h3>
+            <label class="toggle-row">
+              <input type="checkbox" id="toggle-coupled-buoyancy" checked />
+              <span>Coupled Hot-Gas Buoyancy (MTT/Woods)</span>
+            </label>
+            <div class="physics-telemetry" id="physics-telemetry">
+              <div><span>Plume Top / LNB</span><strong id="phys-lnb">—</strong></div>
+              <div><span>Vent Air ρₐ</span><strong id="phys-rho">—</strong></div>
+              <div><span>Mass Conserved</span><strong id="phys-mass">—</strong></div>
+            </div>
+            <label class="slider-row">
+              <span>Column Height (Override) <strong id="val-column-height">13.5 km</strong></span>
+              <input type="range" id="param-column-height" min="2" max="40" step="0.5" value="13.5" />
+            </label>
+            <label class="slider-row">
+              <span>Mass Eruption Rate <strong id="val-mer">4.5 × 10⁶ kg/s</strong></span>
+              <input type="range" id="param-mer" min="5.3" max="9.2" step="0.05" value="6.65" />
+            </label>
+            <label class="slider-row">
+              <span>Magma Temperature <strong id="val-magma-temp">950 °C</strong></span>
+              <input type="range" id="param-magma-temp" min="600" max="1200" step="10" value="950" />
+            </label>
+            <label class="slider-row">
+              <span>Gas Fraction (H₂O) <strong id="val-gas-pct">3.8 wt%</strong></span>
+              <input type="range" id="param-gas-pct" min="0.8" max="9.0" step="0.2" value="3.8" />
+            </label>
+            <label class="slider-row">
+              <span>Mean Grain Size (Φ) <strong id="val-phi">1.5 Φ</strong></span>
+              <input type="range" id="param-phi" min="-2" max="5" step="0.25" value="1.5" />
+            </label>
+            <label class="slider-row">
+              <span>Wet Ash Aggregation <strong id="val-wet-agg">20%</strong></span>
+              <input type="range" id="param-wet-agg" min="0" max="100" step="5" value="20" />
+            </label>
+          </section>
+
+          <section class="control-group">
+            <h3>4D Tropical Wind &amp; Diffusion</h3>
+            <label class="slider-row">
+              <span>Jet Wind Speed (15 km) <strong id="val-wind-speed">16 m/s</strong></span>
+              <input type="range" id="param-wind-speed" min="0" max="45" step="1" value="16" />
+            </label>
+            <label class="slider-row">
+              <span>Wind Azimuth <strong id="val-wind-dir">238° WSW</strong></span>
+              <input type="range" id="param-wind-dir" min="0" max="359" step="1" value="238" />
+            </label>
+            <label class="slider-row">
+              <span>Altitude Wind Shear <strong id="val-wind-shear">+25°</strong></span>
+              <input type="range" id="param-wind-shear" min="-90" max="90" step="5" value="25" />
+            </label>
+            <label class="slider-row">
+              <span>Eddy Diffusivity Kₕ <strong id="val-diffusion">3,500 m²/s</strong></span>
+              <input type="range" id="param-diffusion" min="400" max="15000" step="200" value="3500" />
+            </label>
+          </section>
+
+          <section class="control-group">
+            <h3>Display &amp; Topography</h3>
+            <label class="slider-row">
+              <span>Vertical Exaggeration <strong id="val-exag">2.4×</strong></span>
+              <input type="range" id="param-exag" min="1" max="5" step="0.2" value="2.4" />
+            </label>
+            <label class="toggle-row">
+              <input type="checkbox" id="toggle-isopach" checked />
+              <span>Tephra Isopach Heatmap</span>
+            </label>
+            <label class="toggle-row">
+              <input type="checkbox" id="toggle-contours" checked />
+              <span>3D Isopach Contour Lines</span>
+            </label>
+            <label class="toggle-row">
+              <input type="checkbox" id="toggle-wind-vectors" checked />
+              <span>3D Wind Field Arrows</span>
+            </label>
+            <label class="toggle-row">
+              <input type="checkbox" id="toggle-landmarks" checked />
+              <span>Nearby Towns &amp; Landmarks</span>
+            </label>
+            <label class="toggle-row">
+              <input type="checkbox" id="toggle-wireframe" />
+              <span>Terrain Contour Grid</span>
+            </label>
+            <label class="toggle-row">
+              <input type="checkbox" id="toggle-auto-orbit" />
+              <span>Auto-Orbit Camera</span>
+            </label>
+          </section>
+
+          <section class="control-group import-group">
+            <h3>Deposit Contour Map</h3>
+            <div class="import-controls">
+              <input
+                type="file"
+                id="deposit-file-input"
+                accept=".csv,.tsv,.txt,.dat,.out,.asc,.geojson,.json"
+                hidden
+              />
+              <button id="btn-import-deposit" class="btn accent-outline" type="button">
+                Import Deposit…
+              </button>
+              <select id="import-unit" class="unit-select" title="Deposit value unit">
+                <option value="auto" selected>Auto unit</option>
+                <option value="kg_m2">kg/m²</option>
+                <option value="cm">cm</option>
+                <option value="mm">mm</option>
+              </select>
+            </div>
+            <div class="import-secondary-actions">
+              <button id="btn-export-photo" class="btn secondary small" type="button" title="Save PNG snapshot of current 3D WebGL view">
+                3D Photo PNG
+              </button>
+              <button id="btn-export-raster" class="btn secondary small" type="button" title="Save top-down georeferenced GEBCO + isopach contour raster PNG">
+                2D Raster PNG
+              </button>
+            </div>
+            <div class="import-controls">
+              <button id="btn-record-video" class="btn record-btn small" type="button" title="Record simulation video with #324a87 fade-in, top-down deposit snapshot & TephraPH WebGL outro">
+                ● Record Video
+              </button>
+              <select id="video-export-mode" class="unit-select" title="Video encoder & resolution">
+                <option value="ffmpeg-1080p" selected>FFmpeg 1080p MP4</option>
+                <option value="ffmpeg-4k">FFmpeg 4K MP4</option>
+                <option value="raw-720p">Raw 720p WebM</option>
+              </select>
+            </div>
+            <div class="import-secondary-actions">
+              <button id="btn-export-csv" class="btn secondary small" type="button">
+                Export CSV
+              </button>
+              <button id="btn-clear-import" class="btn secondary small hidden" type="button">
+                Back to Live Sim
+              </button>
+            </div>
+            <div class="import-status" id="import-status">
+              Drop or import CSV / Tephra2 / .asc / GeoJSON to render 3D contour map.
+            </div>
+          </section>
+
+          <div class="legend">
+            <div class="legend-title">Tephra Deposit Load (kg/m²)</div>
+            <div class="legend-bar"></div>
+            <div class="legend-labels">
+              <span>0.1</span>
+              <span>10</span>
+              <span>100</span>
+              <span>500+</span>
+            </div>
+          </div>
+
+          <div class="panel-actions">
+            <button id="btn-reset" class="btn secondary">Reset Eruption</button>
+            <button id="btn-camera" class="btn secondary">Reset View</button>
+          </div>
+        </div>
+      </aside>
+
+      <footer class="timeline-bar">
+        <button id="btn-play" class="btn primary" title="Play / Pause">Play</button>
+        <div class="timeline-track">
+          <div class="timeline-labels">
+            <span>T+0 min</span>
+            <span id="timeline-phase">Phase: Plinian Column &amp; Umbrella Spreading</span>
+            <span id="timeline-end-label">T+180 min</span>
+          </div>
+          <div class="scrubber-wrap">
+            <input type="range" id="timeline-scrubber" min="0" max="180" step="0.5" value="0" />
+            <div class="eruption-cutoff-marker" id="eruption-cutoff-marker" title="Eruption end time"></div>
+          </div>
+        </div>
+        <div class="speed-select">
+          <label for="sim-speed">Speed</label>
+          <select id="sim-speed">
+            <option value="1" selected>1× (Real-time)</option>
+            <option value="5">5×</option>
+            <option value="10">10×</option>
+            <option value="20">20×</option>
+            <option value="30">30×</option>
+            <option value="50">50×</option>
+            <option value="80">80×</option>
+            <option value="100">100×</option>
+          </select>
+        </div>
+      </footer>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
