@@ -13,7 +13,7 @@ Interactive 4D Philippine volcanic tephra dispersion, plume dynamics, and ground
 ## Getting Started
 
 ```powershell
-cd "C:\Users\John Paul\Desktop\TephraPH WebGL"
+cd "~\TephraPH WebGL"
 npm.cmd install
 npm.cmd run dev
 ```
