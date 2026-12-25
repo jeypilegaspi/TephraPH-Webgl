@@ -1,0 +1,58 @@
+{
+  "source": "gebco_2019_n25.0_s0.0_w110.0_e134.0.nc",
+  "resolutionArcSec": 15.0,
+  "worldSizeKm": 120.0,
+  "gridSize": 257,
+  "dtype": "int16",
+  "units": "meters",
+  "volcanoes": {
+    "mayon": {
+      "file": "mayon.bin",
+      "centerLat": 13.257,
+      "centerLon": 123.685,
+      "centerElevationM": 2213,
+      "minElevationM": -1206,
+      "maxElevationM": 2213
+    },
+    "taal": {
+      "file": "taal.bin",
+      "centerLat": 14.002,
+      "centerLon": 120.993,
+      "centerElevationM": 173,
+      "minElevationM": -1050,
+      "maxElevationM": 1997
+    },
+    "pinatubo": {
+      "file": "pinatubo.bin",
+      "centerLat": 15.143,
+      "centerLon": 120.35,
+      "centerElevationM": 916,
+      "minElevationM": -2537,
+      "maxElevationM": 1964
+    },
+    "kanlaon": {
+      "file": "kanlaon.bin",
+      "centerLat": 10.412,
+      "centerLon": 123.132,
+      "centerElevationM": 2304,
+      "minElevationM": -509,
+      "maxElevationM": 2304
+    },
+    "bulusan": {
+      "file": "bulusan.bin",
+      "centerLat": 12.769,
+      "centerLon": 124.056,
+      "centerElevationM": 1434,
+      "minElevationM": -3478,
+      "maxElevationM": 2180
+    },
+    "hibok-hibok": {
+      "file": "hibok-hibok.bin",
+      "centerLat": 9.203,
+      "centerLon": 124.673,
+      "centerElevationM": 1187,
+      "minElevationM": -2030,
+      "maxElevationM": 2296
+    }
+  }
+}
