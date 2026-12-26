@@ -27,6 +27,19 @@ const WRF_TOFD_HEFOLD_KM = 1.5;
 // WRF 2D Smagorinsky constant c_s (km_opt = 4 in dyn_em/module_diffusion_em.F)
 const WRF_SMAG_CS = 0.25;
 
+interface PblRegimeParams {
+  readonly pblHeightM: number;
+  readonly moninObukhovL: number;
+  readonly maxEkmanDeg: number;
+}
+
+const PBL_UNSTABLE_WATER: PblRegimeParams = { pblHeightM: 680, moninObukhovL: -220, maxEkmanDeg: 10 };
+const PBL_UNSTABLE_LAND: PblRegimeParams = { pblHeightM: 1350, moninObukhovL: -120, maxEkmanDeg: 18 };
+const PBL_NEUTRAL_WATER: PblRegimeParams = { pblHeightM: 560, moninObukhovL: 1e6, maxEkmanDeg: 12 };
+const PBL_NEUTRAL_LAND: PblRegimeParams = { pblHeightM: 950, moninObukhovL: 1e6, maxEkmanDeg: 24 };
+const PBL_STABLE_WATER: PblRegimeParams = { pblHeightM: 380, moninObukhovL: 280, maxEkmanDeg: 14 };
+const PBL_STABLE_LAND: PblRegimeParams = { pblHeightM: 440, moninObukhovL: 160, maxEkmanDeg: 30 };
+
 const HALF_WORLD_X_KM = WORLD_WIDTH_KM * 0.5;
 const HALF_WORLD_Z_KM = WORLD_HEIGHT_KM * 0.5;
 // Dual-nest WRF terrain cache:
@@ -562,24 +575,73 @@ export class WrfWindModel {
     );
   }
 
+  /**
+   * Returns the WRF YSU/MRF planetary boundary layer height h_PBL (m AGL)
+   * for the active stability regime and surface type (land vs sea).
+   * Shared with AdsDepositionSolver so FALL3D wet scavenging and surface-layer
+   * turbulent dry deposition use the exact same local ABL depth.
+   */
+  public getPblHeightM(stability: WrfPblStability, isWater: boolean): number {
+    return this.getPblParams(stability, isWater).pblHeightM;
+  }
+
+  /**
+   * Computes WRF surface-layer friction velocity u* (m/s) consistent with
+   * phys/module_sf_sfclay.F (Monin-Obukhov similarity with Paulson/Blackadar psi_m).
+   */
+  public computeSurfaceFrictionVelMs(
+    windSpeedMs: number,
+    zRefM: number,
+    z0M: number,
+    stability: WrfPblStability,
+    isWater: boolean
+  ): number {
+    const pbl = this.getPblParams(stability, isWater);
+    const zClamped = Math.max(z0M * 2.5, zRefM);
+    const denom = Math.max(
+      1.5,
+      Math.log(zClamped / z0M) - this.wrfPsiM(zClamped / pbl.moninObukhovL)
+    );
+    return Math.max(0.03, (WRF_KARMAN * Math.max(0.4, windSpeedMs)) / denom);
+  }
+
+  /**
+   * Computes WRF surface-layer aerodynamic resistance R_a (s/m) at height zRefM (m AGL)
+   * using Monin-Obukhov similarity (consistent with module_sf_sfclay.F & Zhang et al. 2001).
+   */
+  public computeAerodynamicResistanceSm(
+    uStarMs: number,
+    zRefM: number,
+    z0M: number,
+    stability: WrfPblStability,
+    isWater: boolean
+  ): number {
+    const pbl = this.getPblParams(stability, isWater);
+    const zClamped = Math.max(z0M * 2.5, zRefM);
+    const zol = zClamped / pbl.moninObukhovL;
+    let psiH = 0;
+    if (zol > 1e-4) {
+      psiH = -Math.min(10.0, 5.0 * zol);
+    } else if (zol < -1e-4) {
+      const x = Math.pow(1.0 - 16.0 * Math.max(-5.0, zol), 0.25);
+      psiH = 2.0 * Math.log(0.5 * (1.0 + x * x));
+    }
+    const denom = Math.max(1.5, Math.log(zClamped / z0M) - psiH);
+    return denom / (WRF_KARMAN * Math.max(0.03, uStarMs));
+  }
+
   private getPblParams(
     stability: WrfPblStability,
     isWater: boolean
-  ): { pblHeightM: number; moninObukhovL: number; maxEkmanDeg: number } {
+  ): PblRegimeParams {
     if (stability === 'unstable') {
-      return isWater
-        ? { pblHeightM: 680, moninObukhovL: -220, maxEkmanDeg: 10 }
-        : { pblHeightM: 1350, moninObukhovL: -120, maxEkmanDeg: 18 };
+      return isWater ? PBL_UNSTABLE_WATER : PBL_UNSTABLE_LAND;
     }
     if (stability === 'stable') {
-      return isWater
-        ? { pblHeightM: 380, moninObukhovL: 280, maxEkmanDeg: 14 }
-        : { pblHeightM: 440, moninObukhovL: 160, maxEkmanDeg: 30 };
+      return isWater ? PBL_STABLE_WATER : PBL_STABLE_LAND;
     }
     // neutral
-    return isWater
-      ? { pblHeightM: 560, moninObukhovL: 1e6, maxEkmanDeg: 12 }
-      : { pblHeightM: 950, moninObukhovL: 1e6, maxEkmanDeg: 24 };
+    return isWater ? PBL_NEUTRAL_WATER : PBL_NEUTRAL_LAND;
   }
 
   /**

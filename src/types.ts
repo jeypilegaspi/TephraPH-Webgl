@@ -55,9 +55,9 @@ export interface SimulationParams {
   ambientRelHumidityPct: number;
   /** Enable FALL3D/FPLUME moist plume thermodynamics (entrained H2O vapor + condensation/freezing latent heat) */
   fplumeMoistThermodynamics: boolean;
-  /** Enable FALL3D dry deposition (gravitational settling + Zhang/Wesely boundary-layer dry deposition) */
+  /** Enable FALL3D-8.0 surface-layer turbulent dry deposition velocity v_d for fine ash (<= 200 um) inside the local surface layer; gravitational settling (Ganser+Cunningham v_s) always acts regardless of this flag */
   dryDepositionEnabled: boolean;
-  /** Enable FALL3D wet deposition / below-cloud & in-cloud precipitation scavenging (Lambda = A * P^B) */
+  /** Enable FALL3D-8.0 below-cloud wet deposition scavenging (Lambda = A * P^B) strictly for fine ash (<= 100 um) inside the local ABL */
   wetDepositionEnabled: boolean;
   /** Precipitation / rainfall rate (mm/h, 0..100) driving FALL3D wet deposition washout */
   precipitationRateMmHr: number;

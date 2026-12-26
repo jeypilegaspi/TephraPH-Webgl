@@ -6,8 +6,14 @@ import {
 } from './atmosphere';
 import { PlumeSolution, samplePlumeNodeAtAltitude } from './plumeSolver';
 import { VolcanicTerrain } from './terrain';
-import { DEPOSIT_GRID_RES, SimulationParams, WORLD_HEIGHT_KM, WORLD_WIDTH_KM } from './types';
-import { sampleWindVectorKmPerMin } from './windArrows';
+import {
+  DEPOSIT_GRID_RES,
+  SimulationParams,
+  WORLD_HEIGHT_KM,
+  WORLD_WIDTH_KM,
+  WrfPblStability,
+} from './types';
+import { getWrfWindModel, sampleWindVectorKmPerMin } from './windArrows';
 
 const HALF_WORLD_X_KM = WORLD_WIDTH_KM * 0.5;
 const HALF_WORLD_Z_KM = WORLD_HEIGHT_KM * 0.5;
@@ -35,9 +41,14 @@ const SUZUKI_LAMBDA = 2.0;
 // Ernst et al. (1996) turbulent plume-margin escape probability parameter
 const MARGIN_SEDIMENTATION_P = 0.32;
 
-// FALL3D-8.0 (Folch et al. 2020) wet deposition scavenging constants: Lambda = A * P^B (s^-1)
+// FALL3D-8.0 (Folch et al. 2020, GMD 13, 1431-1458, Section 2.5) wet deposition scavenging
+// constants: Lambda = A * P^B (s^-1), strictly limited to d <= 100 um inside the local ABL
 const FALL3D_WET_A = 8.4e-5; // s^-1 per (mm/h)^B
 const FALL3D_WET_B = 0.79;
+const FALL3D_WET_MAX_DIAM_M = 1.0e-4; // 100 um strict wet-scavenging cut-off
+
+// Surface-layer turbulent dry deposition cut-off for fine ash (Zhang et al. 2001 / Feng 2008)
+const FALL3D_TURB_DRY_MAX_DIAM_M = 2.0e-4; // 200 um
 
 // Maximum airborne ADS packets pooled (Struct-of-Arrays for zero GC churn)
 const MAX_ADS_PACKETS = 10000;
@@ -56,7 +67,8 @@ interface CatalogClastSpec {
   vTermLut: Float32Array;
 }
 
-const MAIN_PHIS = [-4.25, -3.0, -1.75, -0.5, 0.75, 2.0, 3.25, 4.5, 5.5];
+// Main pumice/glass-shard spectrum (9 bins): phi 3.5 (88.4 um), 4.5 (44.2 um), 5.5 (22.1 um) <= 100 um
+const MAIN_PHIS = [-4.25, -3.0, -1.75, -0.5, 0.75, 2.0, 3.5, 4.5, 5.5];
 const COARSE_LITHIC_PHIS = [-5.0, -3.5, -2.0, -0.5];
 
 function buildVTermLut(diameterM: number, densityKgM3: number): Float32Array {
@@ -119,7 +131,7 @@ const CLAST_CATALOG: CatalogClastSpec[] = (() => {
 })();
 
 const AGGREGATE_CATALOG_ID = CLAST_CATALOG.length - 1;
-const FINE_ASH_PRE_AGG_CATALOG_ID = MAIN_PHIS.indexOf(3.25); // Pre-umbrella fine-ash ascent proxy
+const FINE_ASH_PRE_AGG_CATALOG_ID = MAIN_PHIS.indexOf(3.5); // Pre-umbrella fine-ash ascent proxy (88.4 um)
 
 function sampleCatalogVTermMs(catalogId: number, altKmASL: number): number {
   const lut = CLAST_CATALOG[catalogId].vTermLut;
@@ -389,12 +401,13 @@ export class AdsDepositionSolver {
     wetDepositGrid?: Float32Array
   ): boolean {
     const dtSec = dtMin * 60.0;
-    const wetCloudTopKm = Math.min(14.0, Math.max(6.5, effLnbKmASL));
     const wetRatePerSecBase =
       params.wetDepositionEnabled && params.precipitationRateMmHr > 0.01
         ? FALL3D_WET_A * Math.pow(params.precipitationRateMmHr, FALL3D_WET_B)
         : 0;
-    const dryEnabled = params.dryDepositionEnabled !== false;
+    // Controls ONLY the extra surface-layer turbulent dry deposition velocity v_d for fine ash;
+    // gravitational settling (v_s) ALWAYS acts at 100% speed and deposits onto the ground.
+    const turbDryEnabled = params.dryDepositionEnabled !== false;
 
     // 1. Accumulate and emit column-distributed ADS packets
     if (plumeStepMassKg > 0) {
@@ -482,9 +495,8 @@ export class AdsDepositionSolver {
             kh,
             fttSec,
             cPowerLaw,
-            dryEnabled,
+            turbDryEnabled,
             wetRatePerSecBase,
-            wetCloudTopKm,
             tephraFallGrid,
             depositGrid,
             dryDepositGrid,
@@ -514,9 +526,8 @@ export class AdsDepositionSolver {
           kh,
           fttSec,
           cPowerLaw,
-          dryEnabled,
+          turbDryEnabled,
           wetRatePerSecBase,
-          wetCloudTopKm,
           tephraFallGrid,
           depositGrid,
           dryDepositGrid,
@@ -558,18 +569,85 @@ export class AdsDepositionSolver {
   }
 
   /**
-   * FALL3D-8.0 (Folch et al. 2020; Zhang et al. 2001) boundary-layer turbulent dry deposition
-   * velocity increment v_d (m/s) for fine ash near rough terrain (z_AGL <= 1.2 km).
+   * O(1) bilinear lookup of cached local ground/sea elevation (km ASL) at world (xKm, zKm).
+   * Returns 0.0 over ocean/sea and true DEM height over land.
    */
-  private computeBoundaryDryDepBonusMs(diamM: number, vTermMs: number, altKmASL: number): number {
-    if (diamM > 2.0e-4 || altKmASL > this.maxDemKmASL + 1.2) return 0;
-    // Aerodynamic + quasi-laminar surface resistance (u* ~ 0.42 m/s, z0 ~ 0.5 m tropical terrain)
-    const ra = 18.0; // s/m
-    const stokes = (vTermMs * 0.42 * 0.42) / (9.81 * 1.5e-5);
-    const eImp = Math.pow(stokes / (1.0 + stokes), 2.0);
-    const eInt = 0.5 * Math.pow(Math.min(1.0, diamM / 2e-3), 2.0);
-    const rb = 1.0 / Math.max(1e-4, 0.42 * (0.008 + eImp + eInt));
-    return 1.0 / (ra + rb + ra * rb * vTermMs);
+  private sampleDemElevKmAt(xKm: number, zKm: number): number {
+    const maxIdx = DEPOSIT_GRID_RES - 1;
+    const fx = ((xKm + HALF_WORLD_X_KM) / WORLD_WIDTH_KM) * maxIdx;
+    const fz = ((zKm + HALF_WORLD_Z_KM) / WORLD_HEIGHT_KM) * maxIdx;
+    const cx = fx <= 0 ? 0 : fx >= maxIdx ? maxIdx : fx;
+    const cz = fz <= 0 ? 0 : fz >= maxIdx ? maxIdx : fz;
+    const i0 = cx | 0;
+    const j0 = cz | 0;
+    const i1 = i0 < maxIdx ? i0 + 1 : maxIdx;
+    const j1 = j0 < maxIdx ? j0 + 1 : maxIdx;
+    const tx = cx - i0;
+    const tz = cz - j0;
+    const r0 = j0 * DEPOSIT_GRID_RES;
+    const r1 = j1 * DEPOSIT_GRID_RES;
+    const h0 = this.demElevKmASL[r0 + i0] * (1.0 - tx) + this.demElevKmASL[r0 + i1] * tx;
+    const h1 = this.demElevKmASL[r1 + i0] * (1.0 - tx) + this.demElevKmASL[r1 + i1] * tx;
+    return h0 * (1.0 - tz) + h1 * tz;
+  }
+
+  /**
+   * FALL3D-8.0 (Folch et al. 2020 Section 2.4; Zhang et al. 2001; Feng 2008) surface-layer
+   * turbulent dry deposition velocity increment v_d (m/s) for fine ash (d <= 200 um).
+   *
+   * Strictly confined to the local atmospheric surface layer above local ground/sea:
+   *   z_AGL <= surfLayerTopKm = min(0.20 km, 0.15 * h_PBL)
+   * smoothly tapering to 0 at surfLayerTopKm and strictly 0 everywhere aloft.
+   * Uses WRF Monin-Obukhov friction velocity u* and aerodynamic resistance R_a with
+   * sea (z0 = 0.0012 m) vs rough tropical land (z0 = 0.5 m) distinction.
+   */
+  private computeSurfaceDryDepVelocityMs(
+    diamM: number,
+    vTermMs: number,
+    zAglKm: number,
+    pblHeightKm: number,
+    isOverWater: boolean,
+    localWindMs: number,
+    stability: WrfPblStability
+  ): number {
+    if (diamM > FALL3D_TURB_DRY_MAX_DIAM_M) return 0;
+    const surfLayerTopKm = Math.min(0.2, pblHeightKm * 0.15);
+    if (zAglKm >= surfLayerTopKm || surfLayerTopKm <= 1e-4) return 0;
+
+    const wrf = getWrfWindModel();
+    const z0M = isOverWater ? 0.0012 : 0.5;
+    const zAglM = Math.max(10.0, zAglKm * 1000.0);
+    const zRaM = Math.min(50.0, zAglM);
+
+    const uStar = wrf.computeSurfaceFrictionVelMs(localWindMs, zAglM, z0M, stability, isOverWater);
+    const ra = wrf.computeAerodynamicResistanceSm(uStar, zRaM, z0M, stability, isOverWater);
+
+    let eImp: number;
+    let eInt: number;
+    let eBrown: number;
+    let rebound: number;
+
+    if (isOverWater) {
+      // Smooth ocean/water surface (Zhang et al. 2001 Eq. 7a / Slinn & Slinn 1980)
+      const stokes = (vTermMs * uStar * uStar) / (9.81 * 1.5e-5);
+      eImp = stokes > 1e-4 ? Math.pow(10.0, -3.0 / stokes) : 0;
+      eInt = 0;
+      eBrown = 1.0e-3;
+      rebound = 1.0; // Wet sea surface prevents particle rebound
+    } else {
+      // Rough tropical land / vegetated canopy (Zhang et al. 2001 Eq. 7b-10, A_col = 5 mm)
+      const aColM = 0.005;
+      const stokes = (vTermMs * uStar) / (9.81 * aColM);
+      eImp = Math.pow(stokes / (1.0 + stokes), 2.0);
+      eInt = 0.5 * Math.pow(Math.min(1.0, diamM / aColM), 2.0);
+      eBrown = 2.0e-3;
+      rebound = Math.exp(-Math.sqrt(Math.max(0, stokes)));
+    }
+
+    const rb = 1.0 / Math.max(1e-4, 3.0 * uStar * (eBrown + eImp + eInt) * rebound);
+    const vdSurface = 1.0 / (ra + rb + ra * rb * vTermMs);
+    const taper = 1.0 - zAglKm / surfLayerTopKm;
+    return vdSurface * taper;
   }
 
   private advanceSettlingAndDeposit(
@@ -585,37 +663,28 @@ export class AdsDepositionSolver {
     kh: number,
     fttSec: number,
     cPowerLaw: number,
-    dryEnabled: boolean,
+    turbDryEnabled: boolean,
     wetRatePerSecBase: number,
-    wetCloudTopKm: number,
     tephraFallGrid: Float32Array,
     depositGrid: Float32Array,
     dryDepositGrid?: Float32Array,
     wetDepositGrid?: Float32Array
   ): { retired: boolean; dirty: boolean } {
+    const wrfModel = getWrfWindModel();
     const vTermBase = this.getPacketVTermMs(idx, altStart);
     const diamM = this.getPacketDiameterM(idx);
-    const vTermMs =
-      dryEnabled
-        ? vTermBase + this.computeBoundaryDryDepBonusMs(diamM, vTermBase, altStart)
-        : vTermBase * 0.35;
-    const dropKm = (vTermMs * stepSec) / 1000.0;
-    const altEnd = altStart - dropKm;
+    const dropKmEst = (vTermBase * stepSec) / 1000.0;
+    const altEndEst = altStart - dropKmEst;
 
     // Split fast-falling packets inside the terrain elevation band into <= 0.45 km vertical slices
-    const inTerrainBand = altEnd <= this.maxDemKmASL;
-    const numSub = inTerrainBand && dropKm > 0.45 ? Math.min(6, Math.ceil(dropKm / 0.45)) : 1;
+    const inTerrainBand = altEndEst <= this.maxDemKmASL;
+    const numSub = inTerrainBand && dropKmEst > 0.45 ? Math.min(6, Math.ceil(dropKmEst / 0.45)) : 1;
     const subSec = stepSec / numSub;
     const subMin = subSec / 60.0;
 
-    // FALL3D-8.0 wet scavenging collection efficiency E_scav(d): 1.0 for fine ash (d <= 100 um),
-    // tapering smoothly for coarse lapilli where gravitational settling already dominates
-    const wetEff =
-      wetRatePerSecBase > 0
-        ? diamM <= 1.0e-4
-          ? 1.0
-          : Math.exp(-Math.pow((diamM - 1.0e-4) / 3.5e-4, 2.0))
-        : 0;
+    // FALL3D-8.0 (Folch et al. 2020 Section 2.5) strict 100 um cut-off for below-cloud wet scavenging:
+    // E_scav(d) = 1 for d <= 100 um, 0 strictly for d > 100 um.
+    const wetEff = wetRatePerSecBase > 0 && diamM <= FALL3D_WET_MAX_DIAM_M ? 1.0 : 0.0;
     const lambdaWet = wetRatePerSecBase * wetEff;
 
     let x = xStart;
@@ -627,24 +696,41 @@ export class AdsDepositionSolver {
 
     for (let s = 0; s < numSub; s++) {
       const sVBase = s === 0 ? vTermBase : this.getPacketVTermMs(idx, alt);
-      const sVTerm = dryEnabled
-        ? sVBase + this.computeBoundaryDryDepBonusMs(diamM, sVBase, alt)
-        : sVBase * 0.35;
       const yOld = alt;
-      const yMidEst = Math.max(0, yOld - 0.5 * ((sVTerm * subSec) / 1000.0));
+      const yMidEst = Math.max(0, yOld - 0.5 * ((sVBase * subSec) / 1000.0));
 
       // Sample 4D WRF-ARW 3D wind (vx, vy, vz) at packet world position (x, z) and midpoint altitude
       sampleWindVectorKmPerMin(yMidEst, simMinutes, params, this.tmpWind, useNaturalGusts, x, z);
+
+      // Local ground elevation & height above ground (AGL) for surface-layer dry dep & ABL wet scavenging
+      const hLocalKm = this.sampleDemElevKmAt(x, z);
+      const isOverWater = hLocalKm <= 0.005;
+      const pblHeightKm = wrfModel.getPblHeightM(params.wrfPblStability, isOverWater) * 0.001;
+      const zAglOldKm = Math.max(0, yOld - hLocalKm);
+
+      // Gravitational settling (sVBase) ALWAYS acts at 100% speed; turbDryEnabled toggles ONLY
+      // the extra surface-layer turbulent dry deposition velocity v_d for fine ash (d <= 200 um).
+      let vDryTurbMs = 0;
+      if (turbDryEnabled && diamM <= FALL3D_TURB_DRY_MAX_DIAM_M) {
+        const localWindMs = Math.hypot(this.tmpWind.x, this.tmpWind.z) / 0.06;
+        vDryTurbMs = this.computeSurfaceDryDepVelocityMs(
+          diamM,
+          sVBase,
+          zAglOldKm,
+          pblHeightKm,
+          isOverWater,
+          localWindMs,
+          params.wrfPblStability
+        );
+      }
+      const sVTerm = sVBase + vDryTurbMs;
+
       const xNew = x + this.tmpWind.x * subMin;
       const zNew = z + this.tmpWind.z * subMin;
       // Net settling velocity incorporates WRF kinematic orographic vertical wind vy (km/min -> m/s)
       const wOroMs = this.tmpWind.y / 0.06;
       const netFallMs = sVTerm - wOroMs;
-      let yNew = yOld - (netFallMs * subSec) / 1000.0;
-      if (!dryEnabled && yNew < this.minDemKmASL + 0.12) {
-        // When dry deposition is disabled, ash remains suspended in boundary layer unless washed out by rain
-        yNew = this.minDemKmASL + 0.12;
-      }
+      const yNew = yOld - (netFallMs * subSec) / 1000.0;
 
       // Exact two-regime Tephra2 / Suzuki horizontal variance growth (Bonadonna et al. 2005)
       const tMid = tFall + 0.5 * subSec;
@@ -654,22 +740,59 @@ export class AdsDepositionSolver {
           : 4.0 * cPowerLaw * Math.pow(tMid, 1.5) * subSec;
       const sigSqNew = sigSq + dSigSq;
 
-      // FALL3D-8.0 Wet Deposition (below-cloud / in-cloud rain scavenging): dM_wet = M * (1 - exp(-Lambda * dt))
-      if (lambdaWet > 0 && yMidEst <= wetCloudTopKm && this.massKg[idx] > 1.0) {
-        const wetFrac = 1.0 - Math.exp(-lambdaWet * subSec);
-        const scavMass = this.massKg[idx] * wetFrac;
-        this.massKg[idx] -= scavMass;
-        this.wetPendingMassKg[idx] += scavMass;
-        this.wetPendingAgeSec[idx] += subSec;
+      // FALL3D-8.0 Wet Deposition (below-cloud precipitation scavenging, Folch et al. 2020 Section 2.5):
+      // Strictly limited to fine ash (d <= 100 um) inside the local Atmospheric Boundary Layer (z_AGL <= h_PBL).
+      if (lambdaWet > 0 && this.massKg[idx] > 1.0) {
+        const xMid = 0.5 * (x + xNew);
+        const zMid = 0.5 * (z + zNew);
+        const yMidActual = 0.5 * (yOld + yNew);
+        const hMidKm = this.sampleDemElevKmAt(xMid, zMid);
+        const isMidWater = hMidKm <= 0.005;
+        const pblMidKm = wrfModel.getPblHeightM(params.wrfPblStability, isMidWater) * 0.001;
+        const zAglMidKm = Math.max(0, yMidActual - hMidKm);
 
-        const shouldFlushWet =
-          this.wetPendingMassKg[idx] >= 0.04 * (this.massKg[idx] + this.wetPendingMassKg[idx]) ||
-          this.wetPendingAgeSec[idx] >= 90.0 ||
-          this.massKg[idx] <= 1.0;
+        if (zAglMidKm <= pblMidKm) {
+          const wetFrac = 1.0 - Math.exp(-lambdaWet * subSec);
+          const scavMass = this.massKg[idx] * wetFrac;
+          this.massKg[idx] -= scavMass;
+          this.wetPendingMassKg[idx] += scavMass;
+          this.wetPendingAgeSec[idx] += subSec;
 
-        if (shouldFlushWet && this.wetPendingMassKg[idx] > 0) {
-          const cxMidM = 0.5 * (x + xNew) * 1000.0;
-          const czMidM = 0.5 * (z + zNew) * 1000.0;
+          const shouldFlushWet =
+            this.wetPendingMassKg[idx] >= 0.04 * (this.massKg[idx] + this.wetPendingMassKg[idx]) ||
+            this.wetPendingAgeSec[idx] >= 90.0 ||
+            this.massKg[idx] <= 1.0;
+
+          if (shouldFlushWet && this.wetPendingMassKg[idx] > 0) {
+            const cxMidM = xMid * 1000.0;
+            const czMidM = zMid * 1000.0;
+            const sigmaMidM = Math.sqrt(Math.max(6400.0, 0.5 * (sigSq + sigSqNew)));
+            const didWet = this.depositSliceOntoDem(
+              cxMidM,
+              czMidM,
+              sigmaMidM,
+              this.wetPendingMassKg[idx],
+              -1e9,
+              1e9,
+              true,
+              tephraFallGrid,
+              depositGrid,
+              dryDepositGrid,
+              wetDepositGrid
+            );
+            if (didWet) dirty = true;
+            this.wetPendingMassKg[idx] = 0;
+            this.wetPendingAgeSec[idx] = 0;
+          }
+
+          if (this.massKg[idx] <= 1.0 && this.wetPendingMassKg[idx] <= 0) {
+            this.active[idx] = 0;
+            return { retired: true, dirty };
+          }
+        } else if (this.wetPendingMassKg[idx] > 0) {
+          // Packet rose out of local PBL: flush any previously scavenged wet mass right away
+          const cxMidM = xMid * 1000.0;
+          const czMidM = zMid * 1000.0;
           const sigmaMidM = Math.sqrt(Math.max(6400.0, 0.5 * (sigSq + sigSqNew)));
           const didWet = this.depositSliceOntoDem(
             cxMidM,
@@ -687,11 +810,6 @@ export class AdsDepositionSolver {
           if (didWet) dirty = true;
           this.wetPendingMassKg[idx] = 0;
           this.wetPendingAgeSec[idx] = 0;
-        }
-
-        if (this.massKg[idx] <= 1.0 && this.wetPendingMassKg[idx] <= 0) {
-          this.active[idx] = 0;
-          return { retired: true, dirty };
         }
       }
 
@@ -721,8 +839,8 @@ export class AdsDepositionSolver {
         return { retired: true, dirty };
       }
 
-      // Topography-aware DRY deposition intersection (only when dryDepositionEnabled is true)
-      if (dryEnabled && yNew <= this.maxDemKmASL) {
+      // Topography-aware gravitational (+ surface dry) deposition onto DEM: ALWAYS active!
+      if (yNew <= this.maxDemKmASL) {
         const upperBoundKm = this.prevCheckedAltKm[idx];
         const isFinalSlice = yNew <= this.minDemKmASL;
         const minSliceKm = Math.min(0.45, Math.max(0.1, sigmaKm * 0.06));

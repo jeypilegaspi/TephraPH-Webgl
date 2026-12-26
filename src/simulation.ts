@@ -167,9 +167,9 @@ export class Tephra4DSimulation {
   public readonly depositGrid = new Float32Array(DEPOSIT_GRID_RES * DEPOSIT_GRID_RES);
   /** Pure atmospheric ADS tephra-fall deposit grid (dry + wet, excluding PDC ignimbrite) in kg/m^2 */
   public readonly tephraFallGrid = new Float32Array(DEPOSIT_GRID_RES * DEPOSIT_GRID_RES);
-  /** Pure FALL3D dry-deposited airfall tephra grid (gravitational + boundary-layer dry dep) in kg/m^2 */
+  /** FALL3D dry-deposited airfall tephra grid (gravitational settling + optional surface-layer turbulent v_d) in kg/m^2 */
   public readonly dryDepositGrid = new Float32Array(DEPOSIT_GRID_RES * DEPOSIT_GRID_RES);
-  /** Pure FALL3D wet-deposited (rainout/washout scavenging) tephra grid in kg/m^2 */
+  /** FALL3D-8.0 wet-deposited airfall tephra grid (below-cloud ABL rainout scavenging for d <= 100 um) in kg/m^2 */
   public readonly wetDepositGrid = new Float32Array(DEPOSIT_GRID_RES * DEPOSIT_GRID_RES);
 
   // Render buffer attributes

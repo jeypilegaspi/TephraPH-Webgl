@@ -307,13 +307,13 @@
               <div><span>Dry / Wet Mass</span><strong id="ads-dry-wet">0.0 / 0.0 Mt</strong></div>
               <div><span>Airborne Sheets</span><strong id="ads-packets">0</strong></div>
             </div>
-            <label class="toggle-row" title="FALL3D Dry Deposition: Ganser 3-regime gravitational settling + Zhang/Wesely boundary-layer dry deposition velocity.">
+            <label class="toggle-row" title="FALL3D-8.0 Surface-Layer Turbulent Dry Deposition: adds Zhang/Feng turbulent dry deposition velocity v_d for fine ash (&lt;= 200 µm) inside the local surface layer (land z0=0.5 m vs sea z0=0.0012 m). Normal Ganser+Cunningham gravitational settling ALWAYS acts and deposits onto the ground even when unchecked.">
               <input type="checkbox" id="toggle-dry-dep" checked />
-              <span>Dry Deposition (Gravitational + PBL v_d)</span>
+              <span>Turbulent Dry Deposition (PBL Fine-Ash v_d)</span>
             </label>
-            <label class="toggle-row" title="FALL3D Wet Deposition: Below-cloud &amp; in-cloud precipitation scavenging Lambda = A * P^B (A = 8.4e-5, B = 0.79).">
+            <label class="toggle-row" title="FALL3D-8.0 Wet Deposition (Folch et al. 2020 Sec. 2.5): below-cloud precipitation scavenging Lambda = A * P^B (A = 8.4e-5 s^-1, B = 0.79), strictly limited to fine ash (d &lt;= 100 µm) inside the local WRF Atmospheric Boundary Layer (z_AGL &lt;= h_PBL).">
               <input type="checkbox" id="toggle-wet-dep" checked />
-              <span>Wet Deposition (FALL3D Rainout Λ=APᴮ)</span>
+              <span>Wet Deposition (FALL3D ABL Rainout Λ=APᴮ)</span>
             </label>
             <label class="slider-row" title="Tropical rainfall rate (mm/h) driving FALL3D wet scavenging washout (0 = dry weather, 5 = light rain, 32 = Typhoon Yunya heavy rain).">
               <span>Precipitation Rate <strong id="val-precip">2.0 mm/h</strong></span>
