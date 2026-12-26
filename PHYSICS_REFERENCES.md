@@ -19,10 +19,15 @@ This document summarizes every physical equation implemented in **TephraPH WebGL
     - Sutherland, W. (1893). *The viscosity of gases and molecular force*. Philosophical Magazine, 36(223), 507–531.
     - Jennings, S. G. (1988). *The mean free path in air*. Journal of Aerosol Science, 19(2), 159–166.
 
+- **4D Tropical Wind Profile (`src/windArrows.ts`)**:
+  - Gaussian upper-tropospheric jet peaking at $15\text{ km}$ ASL beneath the tropical tropopause: $f_{\text{jet}}(z) = 0.23 + 0.77\exp\big(-((z - 15)/8.5)^2\big)$, combined with linear directional wind shear across $0\text{–}25\text{ km}$ ASL and optional mild sinusoidal gust/azimuth modulation when running in manual mode (disabled when time-series forcing is active).
+
 ---
 
 ## 2. 1D Bent-Over Hot-Gas Buoyant Plume & Column Collapse Solver (`src/plumeSolver.ts`)
 Integrates conservation of mass, 3D momentum, and steady-flow thermal energy along the bent plume centerline arc length $ds$ from true vent elevation (`km ASL`) upward (with adaptive spatial stepping $\Delta s = \text{clamp}(0.35 r, 5, 45)\text{ m}$):
+- **Decompressed Vent Exit Velocity & Radius**:
+  $$c_s = \sqrt{n_0 R_v T_0 \gamma_{\text{eff}}}, \qquad u_0 = \text{clamp}(1.45\, c_s,\ 65,\ 275)\text{ m/s}, \qquad r_0 = \sqrt{\frac{\text{MER}}{\pi \rho_{\text{mix},0} u_0}}$$
 - **Air Entrainment** (radial + cross-wind bent-over entrainment along $ds$, $\alpha = 0.09$, $\beta = 0.50$):
   $$\frac{dM_{\text{air}}}{ds} = 2\pi r \rho_a \left(\alpha |U - W_\parallel| + \beta W_\perp\right)$$
 - **Ideal-Gas Bulk Mixture Density** (silicate pyroclasts + magmatic $\text{H}_2\text{O}$ vapor + entrained dry air at hydrostatic barometric pressure $P_a(z)$):
@@ -76,7 +81,7 @@ $$u_r(r) = \frac{2}{3}\left(\frac{3\lambda N Q}{2\pi}\right)^{1/2} r^{-1/2}$$
 ---
 
 ## 5. Advection–Diffusion, Solid Mass Conservation & Wet Ash Aggregation (`src/simulation.ts`)
-- **Stochastic Fickian Turbulent Diffusion** ($\Delta x = \mathcal{N}(0, 1)\sqrt{2 K_h \Delta t}$ with physical $K_h$ in $\text{m}^2/\text{s}$) & **Exact Solid-Tephra Mass Conservation** ($dM_{\text{solid}} = \text{MER}\cdot(1 - n_{g0})\,\Delta t$, $\sigma = m_p / A_{\text{cell}}$ in $\text{kg/m}^2$):
+- **Stochastic Fickian Turbulent Diffusion** ($\Delta x = \mathcal{N}(0, 1)\sqrt{2 K_h \Delta t}$ with physical $K_h$ in $\text{m}^2/\text{s}$ and vertical eddy diffusivity $K_z = 0.02 K_h$) & **Exact Solid-Tephra Mass Conservation** ($dM_{\text{solid}} = \text{MER}\cdot I(t)\cdot(1 - n_{g0})\,\Delta t$, $\sigma = m_p / A_{\text{cell}}$ in $\text{kg/m}^2$; estimated tephra-fall thickness assumes bulk deposit density $\rho_{\text{dep}} = 1000\text{ kg/m}^3$, i.e. $1\text{ kg/m}^2 = 1\text{ mm}$):
   - **Reference**: Bonadonna, C., Connor, C. B., Houghton, B. F., Connor, L., Byrne, M., Laing, A., & Hincks, T. K. (2005). *Probabilistic modeling of tephra dispersal: Hazard assessment of a multiphase rhyolitic eruption at Tarawera, New Zealand (Tephra2)*. Journal of Geophysical Research: Solid Earth, 110(B3), B03203.
 - **Wet / Electrostatic Fine-Ash Aggregation** ($\Phi \ge 2.5$ binding into porous accretionary lapilli, $d_{\text{agg}} \approx 0.35\text{–}0.85\text{ mm}$, $\rho_{\text{agg}} \approx 650\text{ kg/m}^3$):
   - **References**:
@@ -93,8 +98,8 @@ $$u_r(r) = \frac{2}{3}\left(\frac{3\lambda N Q}{2\pi}\right)^{1/2} r^{-1/2}$$
 Models partial and full column-collapse ignimbrites & surges separately from buoyant plume tephra dispersion:
 - **Exact Slope Gravity & Voellmy–Salm Basal Resistance**:
   $$\mathbf{a}_g = -g'\frac{\nabla h_{\text{eff}}}{1 + |\nabla h_{\text{eff}}|^2}, \qquad a_r = \mu\, g'\cos\theta + \frac{g\,|\mathbf{v}|^2}{\xi\, H_{\text{flow}}}$$
-  where $g' = g(\rho_{\text{pdc}} - \rho_a(z))/\rho_{\text{pdc}}$ couples to barometric air density $\rho_a(z)$, and $h_{\text{eff}}(x,z) = h_{\text{DEM}} + h_{\text{ignimbrite}}$ provides dynamic valley-filling topographic feedback as channels fill and subsequent pulses overtop.
-- **Progressive Basal Aggradation & Co-Ignimbrite Elutriation**: Continuously deposits ignimbrite along proximal caldera walls, flanks, and valleys (bulk $\rho_{\text{ign}} = 1350\text{ kg/m}^3$, tracking unconsolidated lahar-source volume) while elutriating hot fine ash ($\Phi \ge 2.3$) upward into the 4D wind field.
+  where $g' = g(\rho_{\text{pdc}} - \rho_a(z))/\rho_{\text{pdc}}$ couples to barometric air density $\rho_a(z)$ (with bulk flow density $\rho_{\text{pdc}} = 18\text{ kg/m}^3$, turbulent drag parameter $\xi = 600\text{ m/s}^2$, and user-tunable Coulomb basal friction $\mu \in [0.05, 0.25]$), and $h_{\text{eff}}(x,z) = h_{\text{DEM}} + h_{\text{ignimbrite}}$ provides dynamic valley-filling topographic feedback as channels fill and subsequent pulses overtop.
+- **Progressive Basal Aggradation & Co-Ignimbrite Elutriation**: Continuously deposits ignimbrite along proximal caldera walls, flanks, and valleys (bulk $\rho_{\text{ign}} = 1350\text{ kg/m}^3$, tracking unconsolidated lahar-source volume) while elutriating hot fine ash ($\Phi \ge 2.3$) upward into the 4D wind field. *(When the dedicated Voellmy–Salm PDC toggle is disabled during full column collapse, `src/simulation.ts` falls back to a simplified reduced-gravity linear-drag PDC mode.)*
 - **References**:
   - Voellmy, A. (1955). *Über die Zerstörungskraft von Lawinen*. Schweizerische Bauzeitung, 73, 159–162.
   - Sheridan, M. F., & Macías, J. L. (1995). *Estimation of risk probability for gravity-driven pyroclastic flows at Volcán Colima, Mexico*. Journal of Volcanology and Geothermal Research, 66(1–4), 251–256.
