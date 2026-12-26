@@ -18,10 +18,11 @@ import {
   samplePlumeNodeAtAltitude,
   solveHotGasPlume,
 } from './plumeSolver';
+import { PyroclasticFlowEngine } from './pdcEngine';
 
 export type SimStateResolver = (tMin: number) => EffectiveSimState;
 
-const MAX_PARTICLES = 32000;
+const MAX_PARTICLES = 48000;
 const HALF_WORLD = WORLD_SIZE_KM * 0.5;
 const CELL_SIZE_M = (WORLD_SIZE_KM * 1000.0) / (DEPOSIT_GRID_RES - 1);
 const CELL_AREA_M2 = CELL_SIZE_M * CELL_SIZE_M;
@@ -145,7 +146,11 @@ class Mulberry32 {
 
 export class Tephra4DSimulation {
   public readonly points: THREE.Points;
+  public readonly pdcEngine: PyroclasticFlowEngine;
+  /** Combined total deposit grid (tephra fall + PDC ignimbrite) in kg/m^2 */
   public readonly depositGrid = new Float32Array(DEPOSIT_GRID_RES * DEPOSIT_GRID_RES);
+  /** Pure atmospheric tephra-fall deposit grid (excluding PDC ignimbrite) in kg/m^2 */
+  public readonly tephraFallGrid = new Float32Array(DEPOSIT_GRID_RES * DEPOSIT_GRID_RES);
 
   // Render buffer attributes
   private readonly positions = new Float32Array(MAX_PARTICLES * 3);
@@ -219,11 +224,13 @@ export class Tephra4DSimulation {
 
     this.points = new THREE.Points(geometry, this.material);
     this.points.frustumCulled = false;
+    this.pdcEngine = new PyroclasticFlowEngine(terrain);
     this.reset();
   }
 
   public setPixelRatio(dpr: number): void {
     this.material.uniforms.uPixelRatio.value = dpr;
+    this.pdcEngine.setPixelRatio(dpr);
   }
 
   /**
@@ -241,6 +248,7 @@ export class Tephra4DSimulation {
       this.positions[idx3 + 1] = this.terrain.altitudeKmASLToRenderY(x, z, this.physAltKmASL[i]);
     }
     (this.points.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+    this.pdcEngine.syncTerrain();
   }
 
   public reset(): void {
@@ -258,7 +266,9 @@ export class Tephra4DSimulation {
     this.states.fill(STATE_INACTIVE);
     this.alphas.fill(0);
     this.depositGrid.fill(0);
+    this.tephraFallGrid.fill(0);
     this.depositDirty = true;
+    this.pdcEngine.reset();
     this.syncGeometry();
   }
 
@@ -289,17 +299,70 @@ export class Tephra4DSimulation {
       t += step;
     }
     if (clamped === 0) {
-      const s0 = resolveState(0);
-      this.lastIntensity = s0.intensity;
-      this.lastPhaseLabel = s0.phaseLabel;
-      this.lastPlumeSolution = solveHotGasPlume(
-        this.ventElevKmASL,
-        s0.params,
-        0,
-        !s0.isTimeSeriesDriven
-      );
+      this.refreshPlumePreview(resolveState);
     }
     this.syncGeometry();
+  }
+
+  /**
+   * Re-solves the 1D hot-gas plume telemetry at the current simMinutes without advancing
+   * simulation time, so slider/toggle edits immediately update solved height & LNB while paused.
+   */
+  public refreshPlumePreview(resolveState: SimStateResolver): void {
+    const state = resolveState(this.simMinutes);
+    const params = state.params;
+    const intensity = state.intensity;
+    this.lastIntensity = intensity;
+
+    const fullPlumeParams =
+      intensity > 0.01
+        ? { ...params, massEruptionRate: params.massEruptionRate * intensity }
+        : params;
+    let rawSolution = solveHotGasPlume(
+      this.ventElevKmASL,
+      fullPlumeParams,
+      this.simMinutes,
+      !state.isTimeSeriesDriven
+    );
+
+    const useCoupled = params.coupledBuoyancy && !state.hasExplicitHeightTrack;
+    const isCollapsing = useCoupled && rawSolution.isCollapsing;
+    const pdcFraction = params.pdcEngineEnabled
+      ? isCollapsing
+        ? 1.0
+        : THREE.MathUtils.clamp(params.pdcCollapseFractionPct / 100.0, 0, 1)
+      : 0;
+
+    if (!isCollapsing && pdcFraction > 0.01 && pdcFraction < 0.99 && intensity > 0.01) {
+      rawSolution = solveHotGasPlume(
+        this.ventElevKmASL,
+        {
+          ...fullPlumeParams,
+          massEruptionRate: Math.max(0.01, fullPlumeParams.massEruptionRate * (1.0 - pdcFraction)),
+        },
+        this.simMinutes,
+        !state.isTimeSeriesDriven
+      );
+    }
+    const effColAboveVent = useCoupled
+      ? rawSolution.columnHeightAboveVentKm
+      : Math.max(1.0, params.columnHeightKm);
+    const effTopKmASL = this.ventElevKmASL + effColAboveVent;
+    const effLnbKmASL = useCoupled
+      ? rawSolution.lnbKmASL
+      : this.ventElevKmASL + effColAboveVent * 0.78;
+
+    this.lastPlumeSolution = {
+      ...rawSolution,
+      lnbKmASL: effLnbKmASL,
+      topKmASL: effTopKmASL,
+      columnHeightAboveVentKm: effColAboveVent,
+      isCollapsing,
+    };
+    this.lastPhaseLabel =
+      isCollapsing && intensity > 0.01
+        ? 'Column Collapse — Ground-Hugging Pyroclastic Density Currents (PDC)'
+        : state.phaseLabel;
   }
 
   public step(
@@ -328,20 +391,42 @@ export class Tephra4DSimulation {
     const useNaturalGusts = !state.isTimeSeriesDriven;
     this.lastIntensity = intensity;
 
-    // 1. Solve 1D Morton-Taylor-Turner / Woods hot-gas plume in true km ASL
-    const rawSolution = solveHotGasPlume(
+    // 1. Solve 1D bent-over Woods (1988) hot-gas plume in true km ASL using instantaneous MER (scaled by intensity)
+    const fullPlumeParams =
+      intensity > 0.01
+        ? { ...params, massEruptionRate: params.massEruptionRate * intensity }
+        : params;
+    let rawSolution = solveHotGasPlume(
       this.ventElevKmASL,
-      params,
+      fullPlumeParams,
       this.simMinutes,
       useNaturalGusts
     );
 
-    // Determine effective column top & LNB:
-    // - Coupled Hot-Gas Buoyancy (default): strictly driven by 1D thermodynamic buoyancy & collapse
-    // - Manual Override / explicit height time-series: rescales vertical height while preserving
-    //   tropical atmosphere stratification, 3-regime drag, and exact mass conservation
     const useCoupled = params.coupledBuoyancy && !state.hasExplicitHeightTrack;
     const isCollapsing = useCoupled && rawSolution.isCollapsing;
+
+    // Partition solid mass between buoyant Plinian plume and dedicated Voellmy-Salm PDC engine:
+    // Full Woods buoyancy failure forces 100% PDC collapse; otherwise uses partial-collapse fraction.
+    const pdcFraction = params.pdcEngineEnabled
+      ? isCollapsing
+        ? 1.0
+        : THREE.MathUtils.clamp(params.pdcCollapseFractionPct / 100.0, 0, 1)
+      : 0;
+
+    // If partial collapse partitions part of the mass into PDCs, solve the buoyant column for its buoyant MER fraction
+    if (!isCollapsing && pdcFraction > 0.01 && pdcFraction < 0.99 && intensity > 0.01) {
+      rawSolution = solveHotGasPlume(
+        this.ventElevKmASL,
+        {
+          ...fullPlumeParams,
+          massEruptionRate: Math.max(0.01, fullPlumeParams.massEruptionRate * (1.0 - pdcFraction)),
+        },
+        this.simMinutes,
+        useNaturalGusts
+      );
+    }
+
     const effColAboveVent = useCoupled
       ? rawSolution.columnHeightAboveVentKm
       : Math.max(1.0, params.columnHeightKm);
@@ -360,44 +445,90 @@ export class Tephra4DSimulation {
       isCollapsing,
     };
 
-    this.lastPhaseLabel = isCollapsing
-      ? 'Column Collapse — Ground-Hugging Pyroclastic Density Currents (PDC)'
-      : state.phaseLabel;
+    this.lastPhaseLabel =
+      isCollapsing && intensity > 0.01
+        ? 'Column Collapse — Dedicated Voellmy PDC Ignimbrites'
+        : pdcFraction > 0.05 && intensity > 0.01
+          ? `${state.phaseLabel} + ${Math.round(pdcFraction * 100)}% PDC Flows`
+          : state.phaseLabel;
 
-    // 2. Exact Physical Mass Conservation during active venting:
-    //    dM = MER (kg/s) * intensity * dtSec
+    // 2. Exact Physical Solid-Tephra Mass Conservation during active venting:
+    //    dM_solid = MER (kg/s) * intensity * (1 - gasFrac0) * dtSec
+    let pdcStepMassKg = 0;
     if (intensity > 0.01 && params.massEruptionRate > 0.005) {
-      const stepMassKg = params.massEruptionRate * 1e7 * intensity * dtSec;
-      this.eruptedMassKg += stepMassKg;
-      this.unspawnedMassKg += stepMassKg;
+      const gasFrac0 = THREE.MathUtils.clamp(params.gasMassFractionPct / 100, 0.005, 0.15);
+      const totalSolidStepMassKg =
+        params.massEruptionRate * 1e7 * intensity * (1.0 - gasFrac0) * dtSec;
+      this.eruptedMassKg += totalSolidStepMassKg;
 
-      // Keep super-particle spawn rate smooth (~185/min) regardless of MER so mass conservation is exact!
-      const particlesPerMin = 185.0 * Math.max(0.25, intensity);
-      this.spawnAccumulator += particlesPerMin * dtMin;
-      const toSpawn = Math.floor(this.spawnAccumulator);
-      this.spawnAccumulator -= toSpawn;
+      pdcStepMassKg = totalSolidStepMassKg * pdcFraction;
+      const plumeStepMassKg = totalSolidStepMassKg - pdcStepMassKg;
 
-      if (toSpawn > 0) {
-        const massPerParticleKg = this.unspawnedMassKg / toSpawn;
-        this.unspawnedMassKg = 0;
-        for (let s = 0; s < toSpawn; s++) {
-          this.spawnParticle(
-            params,
-            massPerParticleKg,
-            effColAboveVent,
-            effLnbKmASL,
-            effTopKmASL,
-            isCollapsing
-          );
+      if (plumeStepMassKg > 0) {
+        this.unspawnedMassKg += plumeStepMassKg;
+
+        // Keep super-particle spawn rate smooth (~185/min) regardless of MER so mass conservation is exact!
+        const particlesPerMin = 185.0 * Math.max(0.25, intensity * (1.0 - pdcFraction * 0.5));
+        this.spawnAccumulator += particlesPerMin * dtMin;
+        const desiredSpawn = Math.floor(this.spawnAccumulator);
+        this.spawnAccumulator -= desiredSpawn;
+
+        if (desiredSpawn > 0) {
+          // Reserve only reusable (inactive or already-deposited) slots so airborne mass is never overwritten
+          const freeSlots: number[] = [];
+          let cursor = this.spawnCursor;
+          for (let scanned = 0; scanned < MAX_PARTICLES && freeSlots.length < desiredSpawn; scanned++) {
+            const st = this.states[cursor];
+            if (st === STATE_INACTIVE || st === STATE_DEPOSITED) {
+              freeSlots.push(cursor);
+            }
+            cursor = (cursor + 1) % MAX_PARTICLES;
+          }
+          this.spawnCursor = cursor;
+
+          if (freeSlots.length > 0) {
+            const massPerParticleKg = this.unspawnedMassKg / freeSlots.length;
+            this.unspawnedMassKg = 0;
+            for (let s = 0; s < freeSlots.length; s++) {
+              this.spawnParticle(
+                freeSlots[s],
+                params,
+                massPerParticleKg,
+                effColAboveVent,
+                effLnbKmASL,
+                effTopKmASL,
+                isCollapsing
+              );
+            }
+          }
         }
       }
     }
+
+    // 2b. Step dedicated Voellmy-Salm Pyroclastic Flow (PDC) Engine in lockstep
+    this.pdcEngine.step(
+      dtMin,
+      pdcStepMassKg,
+      params,
+      intensity,
+      isCollapsing,
+      rawSolution.collapseHeightAboveVentKm,
+      {
+        onDepositMass: (xKm, zKm, massKg) => {
+          this.accumulateDeposit(xKm, zKm, massKg, true);
+        },
+        onPhoenixAsh: (xKm, zKm, launchAltKmASL, massKg, phi) => {
+          this.injectCoIgnimbriteAsh(xKm, zKm, launchAltKmASL, massKg, phi);
+        },
+      }
+    );
 
     // 3. Physical Fickian Turbulent Diffusivity (K_h in m^2/s -> sigma in km)
     const sigmaHKm = Math.sqrt(2.0 * Math.max(100, params.eddyDiffusivityM2S) * dtSec) / 1000.0;
     const sigmaZKm = Math.sqrt(2.0 * Math.max(10, params.eddyDiffusivityM2S * 0.02) * dtSec) / 1000.0;
 
-    const umbrellaVelKmMin = rawSolution.umbrellaVelocityKmMin;
+    const umbrellaCoeffM32S = rawSolution.umbrellaCoeffM32S;
+    const lnbRadiusM = Math.max(250.0, rawSolution.lnbRadiusKm * 1000.0);
     const umbrellaRadKm = rawSolution.umbrellaRadiusKm;
 
     let active = 0;
@@ -420,12 +551,23 @@ export class Tephra4DSimulation {
         // Sample real 1D hot-gas plume velocity, temperature, radius, and wind-bent axis
         const mappedSolverZ = this.ventElevKmASL + altAboveVent / Math.max(0.1, heightScale);
         const node = samplePlumeNodeAtAltitude(rawSolution, mappedSolverZ);
+        const atm = sampleTropicalAtmosphere(altKmASL);
 
-        // True physical vertical ascent speed (m/s -> km/min)
-        const riseRateKmMin = Math.max(0.35, node.velMs * 0.06);
-        altKmASL += riseRateKmMin * dtMin;
+        // Local clast terminal velocity vs plume updraft velocity (Ernst et al. 1996; Bonadonna & Phillips 2003)
+        const vTermMs = computeTerminalVelocityMs(
+          this.diameterM[i],
+          this.clastDensityKgM3[i],
+          atm.densityKgM3,
+          atm.viscosityPaS,
+          atm.pressurePa,
+          atm.tempK
+        );
 
-        // Expand toward solved MTT/Woods entrainment radius around wind-bent plume centerline
+        // Net upward velocity of clast inside convective stem: u_net = u_plume - v_term
+        const netUpMs = Math.max(0.5, node.velMs - vTermMs);
+        altKmASL += netUpMs * 0.06 * dtMin;
+
+        // Expand toward solved bent-over entrainment radius around wind-bent plume centerline
         const centerX = node.centerOffsetXKm * heightScale;
         const centerZ = node.centerOffsetZKm * heightScale;
         const targetRadiusKm = Math.max(0.35, node.radiusKm * 1.15);
@@ -439,22 +581,59 @@ export class Tephra4DSimulation {
         x += (centerX - x) * Math.min(0.4, dtMin * 0.45) + Math.cos(theta) * expandKm + this.rng.gaussian() * sigmaHKm * 0.45;
         z += (centerZ - z) * Math.min(0.4, dtMin * 0.45) + Math.sin(theta) * expandKm + this.rng.gaussian() * sigmaHKm * 0.45;
 
-        // Thermal incandescence from real solved mixture temperature T_m(z) (glows above ~500 K)
+        // Thermal incandescence from real solved mixture temperature T_m(z) (glows above ~520 K)
         this.heats[i] = THREE.MathUtils.clamp((node.tempK - 520.0) / 560.0, 0, 1);
         this.sizes[i] = Math.min(28.0, 5.5 + targetRadiusKm * 4.2);
         this.alphas[i] = 0.72;
 
-        if (altKmASL >= this.overshootAltKmASL[i]) {
+        // Grain-size-dependent lower/mid-column margin sedimentation (Carey & Sparks 1986; Ernst et al. 1996;
+        // Bonadonna & Phillips 2003): turbulent plumes have a Gaussian radial updraft profile u(r) = u_c * exp(-(r/R)^2),
+        // so coarse pumice lapilli and dense lithic fragments reaching the slower column margins detach early
+        // and blanket the volcano's proximal slopes first.
+        const radialFrac = THREE.MathUtils.clamp(currR / Math.max(0.25, targetRadiusKm), 0, 1.6);
+        const localUpdraftMs = Math.max(1.0, node.velMs * Math.exp(-1.25 * radialFrac * radialFrac));
+        const supportRatio = vTermMs / localUpdraftMs;
+
+        // Coarse clasts (phi <= 0.5, d >= 0.7 mm) & dense lithics shed readily from lower column margins (> 0.4 km above vent)
+        const isCoarseClast = this.phis[i] <= 0.5 || this.clastDensityKgM3[i] >= 2500;
+        const minShedAltKm = isCoarseClast ? 0.35 : Math.min(2.0, effColAboveVent * 0.18);
+        const canShedFromMargin = !isCollapsing && altAboveVent >= minShedAltKm;
+
+        let shedNow = false;
+        if (canShedFromMargin) {
+          if (supportRatio >= 0.72) {
+            shedNow = true;
+          } else {
+            // Ernst et al. (1996) turbulent margin-ejection rate scales with v_t / u_local and coarseness
+            const coarseBoost = isCoarseClast
+              ? 1.0 + 3.2 * THREE.MathUtils.clamp((1.0 - this.phis[i]) / 5.0, 0, 1.3) *
+                (this.clastDensityKgM3[i] >= 2500 ? 1.45 : 1.0)
+              : 0.45;
+            const shedRatePerMin = 1.65 * Math.pow(supportRatio, 1.15) * coarseBoost;
+            const shedProb = 1.0 - Math.exp(-shedRatePerMin * dtMin);
+            shedNow = this.rng.next() < shedProb;
+          }
+        }
+
+        if (shedNow) {
+          // Place detaching coarse clast on the outer column margin so it falls cleanly onto proximal slopes
+          const marginR = Math.max(currR, targetRadiusKm * (0.85 + 0.35 * this.rng.next()));
+          x = centerX + Math.cos(theta) * marginR;
+          z = centerZ + Math.sin(theta) * marginR;
+          this.states[i] = STATE_DISPERSING;
+        } else if (altKmASL >= this.overshootAltKmASL[i]) {
           if (isCollapsing) {
             // Hot-gas buoyancy failed! Column collapses radially into ground-hugging PDCs
+            // Broad radial speed spectrum (8-52 m/s) captures both proximal lag-breccia impact and fast valley surges
             this.states[i] = STATE_PDC;
-            const collapseSpeedKmMin = 1.8 + 1.4 * this.rng.next(); // ~30-55 m/s PDC speed
+            const phiFactor = THREE.MathUtils.clamp((this.phis[i] + 2.0) / 6.0, 0.25, 1.0);
+            const collapseSpeedKmMin = (0.45 + 2.65 * this.rng.next()) * (0.65 + 0.35 * phiFactor);
             this.pdcVelXKmMin[i] = Math.cos(this.radialAngle[i]) * collapseSpeedKmMin;
             this.pdcVelZKmMin[i] = Math.sin(this.radialAngle[i]) * collapseSpeedKmMin;
           } else {
             this.states[i] = STATE_UMBRELLA;
-            this.capCenterX[i] = x;
-            this.capCenterZ[i] = z;
+            this.capCenterX[i] = centerX;
+            this.capCenterZ[i] = centerZ;
           }
         }
         active++;
@@ -490,16 +669,36 @@ export class Tephra4DSimulation {
           continue;
         }
 
-        // Fine ash elutriates upward as buoyant co-ignimbrite phoenix cloud; coarse mass deposits!
-        if (this.phis[i] > 2.6 && this.ageMin[i] > 2.5 && this.rng.next() < 0.08 * dtMin) {
+        // Progressive basal aggradation (Branney & Kokelaar 2002):
+        // PDC continuously deposits ignimbrite along the caldera rim, proximal slopes, and valleys
+        // rather than holding 100% of its mass until full arrest.
+        const coarseBoost = THREE.MathUtils.clamp((2.5 - this.phis[i]) / 4.5, 0, 1.2);
+        const aggradeRatePerMin = 0.24 + 0.28 * coarseBoost + 0.28 / (1.0 + pdcSpeed);
+        const depositFrac = 1.0 - Math.exp(-aggradeRatePerMin * dtMin);
+        const aggradedMassKg = this.particleMassKg[i] * depositFrac;
+        if (aggradedMassKg > 0) {
+          this.particleMassKg[i] -= aggradedMassKg;
+          this.accumulateDeposit(x, z, aggradedMassKg);
+        }
+
+        // Fine ash elutriates upward as buoyant co-ignimbrite phoenix cloud; remaining mass deposits on arrest
+        if (
+          this.phis[i] > 2.6 &&
+          this.ageMin[i] > 2.5 &&
+          this.particleMassKg[i] > 0 &&
+          this.rng.next() < 0.08 * dtMin
+        ) {
           altKmASL = groundKm + 1.8 + 2.5 * this.rng.next();
           this.states[i] = STATE_DISPERSING;
           active++;
-        } else if (pdcSpeed < 0.25 || this.ageMin[i] > 18.0) {
+        } else if (pdcSpeed < 0.25 || this.ageMin[i] > 18.0 || this.particleMassKg[i] < 1.0) {
           this.states[i] = STATE_DEPOSITED;
           this.alphas[i] = 0;
           this.depositedCount++;
-          this.accumulateDeposit(x, z, this.particleMassKg[i]);
+          if (this.particleMassKg[i] > 0) {
+            this.accumulateDeposit(x, z, this.particleMassKg[i]);
+            this.particleMassKg[i] = 0;
+          }
         } else {
           active++;
         }
@@ -507,9 +706,21 @@ export class Tephra4DSimulation {
         // Gravity-current mushroom cap spreading at Level of Neutral Buoyancy (Sparks et al. 1997 / Costa et al. 2013)
         const atm = sampleTropicalAtmosphere(altKmASL);
         const lnbY = this.lnbAltKmASL[i];
-        // Restoring stratification pull scales with Brunt-Vaisala frequency N(z)
+        const vTermUmbMs = computeTerminalVelocityMs(
+          this.diameterM[i],
+          this.clastDensityKgM3[i],
+          atm.densityKgM3,
+          atm.viscosityPaS,
+          atm.pressurePa,
+          atm.tempK
+        );
+
+        // Restoring stratification pull scales with Brunt-Vaisala frequency N(z), while heavy clasts sink toward umbrella base
         const restoreRate = THREE.MathUtils.clamp(atm.bruntVaisalaN * 28.0, 0.28, 0.75);
-        altKmASL += (lnbY - altKmASL) * restoreRate * dtMin + this.rng.gaussian() * sigmaZKm;
+        altKmASL +=
+          (lnbY - altKmASL) * restoreRate * dtMin -
+          vTermUmbMs * 0.025 * dtMin +
+          this.rng.gaussian() * sigmaZKm;
 
         sampleWindVectorKmPerMin(altKmASL, this.simMinutes, params, this.tmpWind, useNaturalGusts);
         this.capCenterX[i] += this.tmpWind.x * dtMin * 0.92;
@@ -521,7 +732,10 @@ export class Tephra4DSimulation {
         const dirX = rFromCap > 0.05 ? rx / rFromCap : Math.cos(this.radialAngle[i]);
         const dirZ = rFromCap > 0.05 ? rz / rFromCap : Math.sin(this.radialAngle[i]);
 
-        const radialSpeed = umbrellaVelKmMin / (1.0 + rFromCap / Math.max(2.0, umbrellaRadKm * 0.45));
+        // Exact Costa et al. (2013) gravity-current radial speed: u_r(r) = coeff / sqrt(r_eff)
+        const rEffM = Math.max(lnbRadiusM, rFromCap * 1000.0);
+        const radialSpeedMs = Math.min(75.0, umbrellaCoeffM32S / Math.sqrt(rEffM));
+        const radialSpeed = radialSpeedMs * 0.06;
         x += this.tmpWind.x * dtMin * 0.92 + dirX * radialSpeed * dtMin + this.rng.gaussian() * sigmaHKm * 0.5;
         z += this.tmpWind.z * dtMin * 0.92 + dirZ * radialSpeed * dtMin + this.rng.gaussian() * sigmaHKm * 0.5;
 
@@ -530,8 +744,18 @@ export class Tephra4DSimulation {
         this.sizes[i] = THREE.MathUtils.lerp(this.sizes[i], targetCapSize, Math.min(1, dtMin * 0.9));
         this.alphas[i] = 0.62;
 
+        // Physical sedimentation from umbrella base & margin (Sparks et al. 1997 Eq. 11.12; Bonadonna & Phillips 2003):
+        // Fallout rate lambda = v_term / H_umbrella -> coarse lapilli & lithics drop out of the inner umbrella margin
+        // rapidly, while fine ash remains suspended and spreads radially outward.
+        const hUmbrellaM = Math.max(1200.0, Math.min(6000.0, effColAboveVent * 220.0));
+        const umbFalloutProb = 1.0 - Math.exp(-(vTermUmbMs * dtSec) / hUmbrellaM);
+
         this.umbrellaTimeLeft[i] -= dtMin;
-        if (this.umbrellaTimeLeft[i] <= 0 || rFromCap > umbrellaRadKm * 1.45) {
+        if (
+          this.rng.next() < umbFalloutProb ||
+          this.umbrellaTimeLeft[i] <= 0 ||
+          rFromCap > umbrellaRadKm * 1.45
+        ) {
           // Check wet / electrostatic ash aggregation upon exiting the humid umbrella (Costa et al. 2010)
           if (
             this.isAggregated[i] === 0 &&
@@ -555,12 +779,14 @@ export class Tephra4DSimulation {
         x += this.tmpWind.x * dtMin + this.rng.gaussian() * sigmaHKm;
         z += this.tmpWind.z * dtMin + this.rng.gaussian() * sigmaHKm;
 
-        // Exact 3-regime terminal settling using tropical air density rho_a(z) AND viscosity mu_a(T(z))
+        // Exact 3-regime Ganser (1993) terminal settling with tropical rho_a(z), mu_a(T), and Cunningham slip C_c(P, T)
         const vTermMs = computeTerminalVelocityMs(
           this.diameterM[i],
           this.clastDensityKgM3[i],
           atm.densityKgM3,
-          atm.viscosityPaS
+          atm.viscosityPaS,
+          atm.pressurePa,
+          atm.tempK
         );
         altKmASL -= vTermMs * 0.06 * dtMin + this.rng.gaussian() * sigmaZKm;
 
@@ -597,6 +823,7 @@ export class Tephra4DSimulation {
   }
 
   private spawnParticle(
+    idx: number,
     params: SimulationParams,
     massKg: number,
     effColAboveVent: number,
@@ -604,9 +831,6 @@ export class Tephra4DSimulation {
     effTopKmASL: number,
     isCollapsing: boolean
   ): void {
-    const idx = this.spawnCursor;
-    this.spawnCursor = (this.spawnCursor + 1) % MAX_PARTICLES;
-
     const idx3 = idx * 3;
     const jitterR = 0.35 * Math.sqrt(this.rng.next());
     const jitterA = this.rng.next() * Math.PI * 2;
@@ -619,11 +843,24 @@ export class Tephra4DSimulation {
     this.physAltKmASL[idx] = startAltKmASL;
     this.positions[idx3 + 1] = this.terrain.altitudeKmASLToRenderY(x, z, startAltKmASL);
 
-    // Krumbein phi grain-size distribution -> physical diameter (m) & density (kg/m^3)
-    const phi = THREE.MathUtils.clamp(params.meanPhi + this.rng.gaussian() * 1.45, -3, 6.5);
+    // Bimodal volcanic Total Grain-Size Distribution (Bonadonna & Houghton 2005; Carey & Sparks 1986):
+    // ~22% coarse proximal sub-population (coarse pumice lapilli & dense 2600 kg/m^3 lithic fragments,
+    // up to 45 mm / phi -5.5) that fall out of the lower column and umbrella collar onto the flanks,
+    // plus ~78% main ash-to-lapilli population centered on params.meanPhi.
+    let phi: number;
+    let clastRho: number;
+    if (this.rng.next() < 0.22) {
+      const coarseMean = Math.min(-0.8, params.meanPhi - 2.6);
+      phi = THREE.MathUtils.clamp(coarseMean + this.rng.gaussian() * 1.35, -5.5, 0.5);
+      // ~38% of coarse proximal clasts are dense juvenile/accidental lithic fragments (~2600 kg/m^3)
+      clastRho = this.rng.next() < 0.38 ? 2600.0 : computeClastDensityKgM3(phi);
+    } else {
+      phi = THREE.MathUtils.clamp(params.meanPhi + this.rng.gaussian() * 1.45, -4.5, 6.5);
+      clastRho = computeClastDensityKgM3(phi);
+    }
     this.phis[idx] = phi;
     this.diameterM[idx] = Math.pow(2, -phi) * 1e-3;
-    this.clastDensityKgM3[idx] = computeClastDensityKgM3(phi);
+    this.clastDensityKgM3[idx] = clastRho;
     this.isAggregated[idx] = 0;
     this.particleMassKg[idx] = massKg;
 
@@ -639,18 +876,13 @@ export class Tephra4DSimulation {
       this.overshootAltKmASL[idx] =
         this.ventElevKmASL + effColAboveVent * (0.72 + 0.32 * this.rng.next());
       this.umbrellaTimeLeft[idx] = 0;
-    } else if (this.rng.next() < 0.78) {
-      // Main buoyant fraction reaches the Neutral Buoyancy Umbrella & Overshooting Dome
+    } else {
+      // Buoyant clasts ascend toward LNB & Overshooting Dome; coarse clasts physically detach
+      // earlier along the convective stem when v_term becomes comparable to local updraft speed
       this.lnbAltKmASL[idx] = effLnbKmASL + (this.rng.next() - 0.5) * Math.min(2.2, lnbSpan * 0.24);
       this.overshootAltKmASL[idx] =
         this.lnbAltKmASL[idx] + overSpan * (0.45 + 0.65 * this.rng.next() * phiLift);
       this.umbrellaTimeLeft[idx] = (2.5 + 6.2 * phiLift) * (0.65 + 0.7 * this.rng.next());
-    } else {
-      // Early-shedding coarse clasts exiting lower convective column margins
-      const midAlt = this.ventElevKmASL + lnbSpan * (0.42 + 0.48 * this.rng.next());
-      this.lnbAltKmASL[idx] = midAlt;
-      this.overshootAltKmASL[idx] = midAlt + 0.4;
-      this.umbrellaTimeLeft[idx] = 0.6 + 1.4 * this.rng.next();
     }
 
     this.sizes[idx] = 5.5;
@@ -662,10 +894,60 @@ export class Tephra4DSimulation {
   }
 
   /**
+   * Injects buoyant fine ash elutriated from a hot pyroclastic density current (co-ignimbrite phoenix cloud)
+   * directly into the 4D wind advection & settling engine, strictly conserving total mass.
+   */
+  private injectCoIgnimbriteAsh(
+    xKm: number,
+    zKm: number,
+    launchAltKmASL: number,
+    massKg: number,
+    phi: number
+  ): void {
+    let slot = -1;
+    let cursor = this.spawnCursor;
+    for (let scanned = 0; scanned < MAX_PARTICLES; scanned++) {
+      const st = this.states[cursor];
+      if (st === STATE_INACTIVE || st === STATE_DEPOSITED) {
+        slot = cursor;
+        this.spawnCursor = (cursor + 1) % MAX_PARTICLES;
+        break;
+      }
+      cursor = (cursor + 1) % MAX_PARTICLES;
+    }
+    if (slot === -1) {
+      // Fallback: preserve exact mass if buffer is completely full of airborne particles
+      this.accumulateDeposit(xKm, zKm, massKg, false);
+      return;
+    }
+
+    const idx3 = slot * 3;
+    this.positions[idx3] = xKm;
+    this.positions[idx3 + 2] = zKm;
+    this.physAltKmASL[slot] = launchAltKmASL;
+    this.positions[idx3 + 1] = this.terrain.altitudeKmASLToRenderY(xKm, zKm, launchAltKmASL);
+
+    this.phis[slot] = phi;
+    this.diameterM[slot] = Math.pow(2, -phi) * 1e-3;
+    this.clastDensityKgM3[slot] = computeClastDensityKgM3(phi);
+    this.isAggregated[slot] = 0;
+    this.particleMassKg[slot] = massKg;
+
+    this.seeds[slot] = this.rng.next();
+    this.radialAngle[slot] = this.rng.next() * Math.PI * 2;
+    this.sizes[slot] = 11.5;
+    this.heats[slot] = 0.25;
+    this.alphas[slot] = 0.44;
+    this.heightFracs[slot] = 0.25;
+    this.ageMin[slot] = 0;
+    this.states[slot] = STATE_DISPERSING;
+  }
+
+  /**
    * Deposits exact physical mass (kg) onto the tephra load grid (kg/m^2) using a strictly
    * normalized 3x3 binomial kernel (sum = 1.0000) so total deposited mass is conserved.
    */
-  private accumulateDeposit(xKm: number, zKm: number, massKg: number): void {
+  private accumulateDeposit(xKm: number, zKm: number, massKg: number, isPdc = false): void {
     this.depositedMassKg += massKg;
     const loadKgM2 = massKg / CELL_AREA_M2;
 
@@ -687,8 +969,12 @@ export class Tephra4DSimulation {
         const gx = cx + dx;
         if (gx < 0 || gx >= DEPOSIT_GRID_RES) continue;
         const cellIdx = gz * DEPOSIT_GRID_RES + gx;
-        const updated = this.depositGrid[cellIdx] + loadKgM2 * kernel[dz + 1][dx + 1];
+        const deltaLoad = loadKgM2 * kernel[dz + 1][dx + 1];
+        const updated = this.depositGrid[cellIdx] + deltaLoad;
         this.depositGrid[cellIdx] = updated;
+        if (!isPdc) {
+          this.tephraFallGrid[cellIdx] += deltaLoad;
+        }
         if (updated > this.maxDepositKgM2) {
           this.maxDepositKgM2 = updated;
         }
@@ -707,15 +993,17 @@ export class Tephra4DSimulation {
     (geom.attributes.aAlpha as THREE.BufferAttribute).needsUpdate = true;
     (geom.attributes.aSeed as THREE.BufferAttribute).needsUpdate = true;
     (geom.attributes.aHeightFrac as THREE.BufferAttribute).needsUpdate = true;
+    this.pdcEngine.syncGeometry();
   }
 
   public getStats(): SimulationStats {
     const maxThicknessCm = this.maxDepositKgM2 / 10;
     const ventAtm = sampleTropicalAtmosphere(this.ventElevKmASL);
+    const pdcStats = this.pdcEngine.getStats();
     return {
       simMinutes: this.simMinutes,
-      activeParticles: this.activeCount,
-      depositedParticles: this.depositedCount,
+      activeParticles: this.activeCount + pdcStats.activeParticles,
+      depositedParticles: this.depositedCount + pdcStats.depositedParticles,
       maxDepositKgM2: this.maxDepositKgM2,
       maxThicknessCm,
       phaseLabel: this.getPhaseLabel(),
@@ -725,6 +1013,10 @@ export class Tephra4DSimulation {
       eruptedMassKg: this.eruptedMassKg,
       depositedMassKg: this.depositedMassKg,
       ventAirDensityKgM3: ventAtm.densityKgM3,
+      pdcActiveParticles: pdcStats.activeParticles,
+      pdcMaxRunoutKm: pdcStats.maxRunoutKm,
+      pdcMaxFillMeters: pdcStats.maxFillMeters,
+      pdcDepositedMassKg: pdcStats.depositedMassKg,
     };
   }
 }

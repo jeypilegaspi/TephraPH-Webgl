@@ -20,6 +20,10 @@ export interface TimeSeriesKeyframe {
   magmaTempC?: number;
   gasMassFractionPct?: number;
   wetAggregationPct?: number;
+  /** Time-variable partial column-collapse PDC mass fraction (0..100% or 0..1) */
+  pdcCollapseFractionPct?: number;
+  /** Time-variable Voellmy-Salm PDC basal friction coefficient mu (0.05..0.25) */
+  pdcBasalFriction?: number;
   /** Optional explicit rates of change (derivatives per minute) */
   dColumnHeightKmPerMin?: number;
   dMerPerMin?: number;
@@ -340,11 +344,29 @@ export function evaluateSimulationState(
     baseParams.wetAggregationPct,
     interpMode
   );
+  const pdcPct = evaluateScalarTrack(
+    tMin,
+    kfs,
+    (k) => k.pdcCollapseFractionPct,
+    () => undefined,
+    baseParams.pdcCollapseFractionPct,
+    interpMode
+  );
+  const pdcMu = evaluateScalarTrack(
+    tMin,
+    kfs,
+    (k) => k.pdcBasalFriction,
+    () => undefined,
+    baseParams.pdcBasalFriction,
+    interpMode
+  );
 
   // Enforce manual eruption cutoff duration cleanly
   const effectiveMer = tMin > erupDur ? 0 : Math.max(0, mer.value);
   const effectiveHeight = clamp(colH.value, 0.5, 45);
   const isErupting = tMin <= erupDur && effectiveMer > 0.01 && effectiveHeight > 0.5;
+  const effectivePdcPct = tMin > erupDur ? 0 : clamp(pdcPct.value, 0, 100);
+  const hasPdcTrack = kfs.some((k) => k.pdcCollapseFractionPct !== undefined);
 
   const effectiveParams: SimulationParams = {
     columnHeightKm: effectiveHeight,
@@ -358,6 +380,9 @@ export function evaluateSimulationState(
     windDirectionDeg: normalizeDeg(wd.value),
     windShearDeg: clamp(shear.value, -180, 180),
     eddyDiffusivityM2S: clamp(diff.value, 200, 25000),
+    pdcEngineEnabled: hasPdcTrack ? true : baseParams.pdcEngineEnabled,
+    pdcCollapseFractionPct: effectivePdcPct,
+    pdcBasalFriction: clamp(pdcMu.value, 0.05, 0.25),
   };
 
   const rates: ParameterRates = {
@@ -433,6 +458,10 @@ function finalizeTimeSeries(
   const maxH = Math.max(0, ...rawKeyframes.map((k) => k.columnHeightKm ?? 0));
   const hDivisor = maxH > 100 ? 1000 : 1;
 
+  // Auto-normalize PDC fraction if user supplied 0..1 instead of 0..100%
+  const maxPdc = Math.max(0, ...rawKeyframes.map((k) => k.pdcCollapseFractionPct ?? 0));
+  const pdcMult = maxPdc > 0 && maxPdc <= 1.0 ? 100 : 1;
+
   const keyframes = rawKeyframes
     .map((k) => ({
       ...k,
@@ -442,6 +471,8 @@ function finalizeTimeSeries(
       columnHeightKm: k.columnHeightKm !== undefined ? k.columnHeightKm / hDivisor : undefined,
       dColumnHeightKmPerMin:
         k.dColumnHeightKmPerMin !== undefined ? k.dColumnHeightKmPerMin / hDivisor : undefined,
+      pdcCollapseFractionPct:
+        k.pdcCollapseFractionPct !== undefined ? k.pdcCollapseFractionPct * pdcMult : undefined,
     }))
     .sort((a, b) => a.timeMin - b.timeMin);
 
@@ -485,6 +516,7 @@ function finalizeTimeSeries(
   if (keyframes.some((k) => k.windSpeedMs !== undefined)) activeFields.push('Wind Speed');
   if (keyframes.some((k) => k.windDirectionDeg !== undefined)) activeFields.push('Wind Dir');
   if (keyframes.some((k) => k.windShearDeg !== undefined)) activeFields.push('Shear');
+  if (keyframes.some((k) => k.pdcCollapseFractionPct !== undefined)) activeFields.push('PDC %');
   if (hasExplicitRates) activeFields.push('d/dt Rates');
 
   return {
@@ -552,6 +584,14 @@ function parseJsonTimeSeries(text: string, fileName: string): LoadedTimeSeries {
       magmaTempC: readNum(row, ['magma_temp_c', 'magmaTempC', 'temp_c']),
       gasMassFractionPct: readNum(row, ['gas_wt_pct', 'gasMassFractionPct', 'gas_pct']),
       wetAggregationPct: readNum(row, ['wet_agg_pct', 'wetAggregationPct', 'aggregation_pct']),
+      pdcCollapseFractionPct: readNum(row, [
+        'pdc_pct',
+        'pdc_collapse_pct',
+        'pdcCollapseFractionPct',
+        'pdc_fraction',
+        'pdc',
+      ]),
+      pdcBasalFriction: readNum(row, ['pdc_mu', 'pdcBasalFriction', 'pdc_basal_friction', 'basal_friction']),
       dColumnHeightKmPerMin: readNum(row, [
         'd_column_height_per_min',
         'dColumnHeightKmPerMin',
@@ -629,6 +669,8 @@ function parseTableTimeSeries(text: string, fileName: string): LoadedTimeSeries 
   const idxTemp = findValCol(['magma_temp', 'temp_c']);
   const idxGas = findValCol(['gas_wt', 'gas_pct', 'gas_fraction']);
   const idxAgg = findValCol(['wet_agg', 'aggregation']);
+  const idxPdcPct = findValCol(['pdc_collapse', 'pdc_pct', 'pdc_frac', 'pdc']);
+  const idxPdcMu = findValCol(['pdc_mu', 'pdc_friction', 'basal_friction']);
 
   const timeHeader = headers[idxTime];
   let baseDateMs: number | null = null;
@@ -667,6 +709,8 @@ function parseTableTimeSeries(text: string, fileName: string): LoadedTimeSeries 
       magmaTempC: getOptNum(cols, idxTemp),
       gasMassFractionPct: getOptNum(cols, idxGas),
       wetAggregationPct: getOptNum(cols, idxAgg),
+      pdcCollapseFractionPct: getOptNum(cols, idxPdcPct),
+      pdcBasalFriction: getOptNum(cols, idxPdcMu),
       dColumnHeightKmPerMin: getOptNum(cols, idxRateH),
       dMerPerMin: getOptNum(cols, idxRateMer),
       dWindSpeedMsPerMin: getOptNum(cols, idxRateWs),
@@ -711,17 +755,27 @@ export function buildSampleTimeSeriesCsv(
   const wd4 = normalizeDeg(p.windDirectionDeg + 32);
   const wd5 = normalizeDeg(p.windDirectionDeg + 40);
 
+  const climacticPdcByVolcano: Record<string, number> = {
+    pinatubo: 45,
+    'hibok-hibok': 35,
+    taal: 22,
+    mayon: 18,
+    kanlaon: 12,
+    bulusan: 8,
+  };
+  const peakPdcPct = climacticPdcByVolcano[preset.id] ?? 20;
+
   const rows = [
     '# TephraPH WebGL Time-Variable Forcing Schedule',
-    `# Volcano: ${preset.name} | Units: time_min (min), column_height_km (km), mer (x1e7 kg/s), wind_speed_ms (m/s), wind_dir_deg (deg)`,
-    '# Rate-of-change columns (d_*_per_min) are optional and drive Cubic Hermite spline derivatives at each timestamp.',
-    'time_min,column_height_km,d_column_height_per_min,mer,d_mer_per_min,wind_speed_ms,d_wind_speed_per_min,wind_dir_deg,d_wind_dir_per_min,wind_shear_deg,d_wind_shear_per_min',
-    `0,${(p.columnHeightKm * 0.35).toFixed(1)},0.35,${(p.massEruptionRate * 0.3).toFixed(2)},0.08,${(p.windSpeedMs * 0.85).toFixed(1)},0.08,${wd1.toFixed(1)},0.35,${p.windShearDeg.toFixed(1)},0.05`,
-    `${t1},${(p.columnHeightKm * 0.85).toFixed(1)},0.18,${(p.massEruptionRate * 0.9).toFixed(2)},0.04,${p.windSpeedMs.toFixed(1)},0.10,${wd2.toFixed(1)},0.45,${(p.windShearDeg + 5).toFixed(1)},0.10`,
-    `${t2},${(p.columnHeightKm * 1.15).toFixed(1)},0.00,${(p.massEruptionRate * 1.25).toFixed(2)},0.00,${(p.windSpeedMs * 1.2).toFixed(1)},0.02,${wd3.toFixed(1)},0.30,${(p.windShearDeg + 12).toFixed(1)},0.05`,
-    `${t3},${(p.columnHeightKm * 0.72).toFixed(1)},-0.22,${(p.massEruptionRate * 0.55).toFixed(2)},-0.06,${(p.windSpeedMs * 1.05).toFixed(1)},-0.06,${wd4.toFixed(1)},0.20,${(p.windShearDeg + 8).toFixed(1)},-0.08`,
-    `${t4},0.5,0.00,0.00,0.00,${(p.windSpeedMs * 0.9).toFixed(1)},-0.04,${wd5.toFixed(1)},0.10,${p.windShearDeg.toFixed(1)},0.00`,
-    `${t5},0.5,0.00,0.00,0.00,${(p.windSpeedMs * 0.78).toFixed(1)},0.00,${wd5.toFixed(1)},0.00,${p.windShearDeg.toFixed(1)},0.00`,
+    `# Volcano: ${preset.name} | Units: time_min (min), column_height_km (km), mer (x1e7 kg/s), wind_speed_ms (m/s), wind_dir_deg (deg), pdc_pct (0..100%)`,
+    '# PDC flows initiate during the climactic phase (pdc_pct = 0 during vent opening & post-eruption).',
+    'time_min,column_height_km,d_column_height_per_min,mer,d_mer_per_min,wind_speed_ms,d_wind_speed_per_min,wind_dir_deg,d_wind_dir_per_min,wind_shear_deg,d_wind_shear_per_min,pdc_pct,pdc_mu',
+    `0,${(p.columnHeightKm * 0.35).toFixed(1)},0.35,${(p.massEruptionRate * 0.3).toFixed(2)},0.08,${(p.windSpeedMs * 0.85).toFixed(1)},0.08,${wd1.toFixed(1)},0.35,${p.windShearDeg.toFixed(1)},0.05,0,${p.pdcBasalFriction.toFixed(3)}`,
+    `${t1},${(p.columnHeightKm * 0.85).toFixed(1)},0.18,${(p.massEruptionRate * 0.9).toFixed(2)},0.04,${p.windSpeedMs.toFixed(1)},0.10,${wd2.toFixed(1)},0.45,${(p.windShearDeg + 5).toFixed(1)},0.10,0,${p.pdcBasalFriction.toFixed(3)}`,
+    `${t2},${(p.columnHeightKm * 1.15).toFixed(1)},0.00,${(p.massEruptionRate * 1.25).toFixed(2)},0.00,${(p.windSpeedMs * 1.2).toFixed(1)},0.02,${wd3.toFixed(1)},0.30,${(p.windShearDeg + 12).toFixed(1)},0.05,${peakPdcPct},${p.pdcBasalFriction.toFixed(3)}`,
+    `${t3},${(p.columnHeightKm * 0.72).toFixed(1)},-0.22,${(p.massEruptionRate * 0.55).toFixed(2)},-0.06,${(p.windSpeedMs * 1.05).toFixed(1)},-0.06,${wd4.toFixed(1)},0.20,${(p.windShearDeg + 8).toFixed(1)},-0.08,${Math.round(peakPdcPct * 0.35)},${p.pdcBasalFriction.toFixed(3)}`,
+    `${t4},0.5,0.00,0.00,0.00,${(p.windSpeedMs * 0.9).toFixed(1)},-0.04,${wd5.toFixed(1)},0.10,${p.windShearDeg.toFixed(1)},0.00,0,${p.pdcBasalFriction.toFixed(3)}`,
+    `${t5},0.5,0.00,0.00,0.00,${(p.windSpeedMs * 0.78).toFixed(1)},0.00,${wd5.toFixed(1)},0.00,${p.windShearDeg.toFixed(1)},0.00,0,${p.pdcBasalFriction.toFixed(3)}`,
   ];
 
   return rows.join('\n');

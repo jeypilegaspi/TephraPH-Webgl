@@ -21,6 +21,12 @@ export interface SimulationParams {
   windShearDeg: number;
   /** Physical horizontal turbulent eddy diffusivity K_h (m^2/s) */
   eddyDiffusivityM2S: number;
+  /** Enable dedicated Voellmy-Salm pyroclastic density current (PDC) engine */
+  pdcEngineEnabled: boolean;
+  /** Partial column-collapse mass fraction partitioned into PDCs (0..100%; forced to 100% on full collapse) */
+  pdcCollapseFractionPct: number;
+  /** Voellmy-Salm basal Coulomb friction coefficient mu (0.05..0.25; lower = longer fluidized ignimbrite runout) */
+  pdcBasalFriction: number;
 }
 
 export interface SimulationStats {
@@ -42,12 +48,21 @@ export interface SimulationStats {
   depositedMassKg: number;
   /** Ambient air density at vent elevation (kg/m^3) */
   ventAirDensityKgM3: number;
+  /** Active dedicated PDC surge parcels */
+  pdcActiveParticles: number;
+  /** Maximum radial PDC runout distance from vent (km) */
+  pdcMaxRunoutKm: number;
+  /** Maximum PDC ignimbrite valley-fill thickness (m, at bulk rho = 1350 kg/m^3) */
+  pdcMaxFillMeters: number;
+  /** Cumulative solid ignimbrite mass emplaced by PDCs (kg) */
+  pdcDepositedMassKg: number;
 }
 
 export interface DisplayOptions {
   showIsopach: boolean;
   showContours: boolean;
   showWindVectors: boolean;
+  showAltitudeRuler: boolean;
   showWireframe: boolean;
   showLandmarks: boolean;
 }

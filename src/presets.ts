@@ -29,6 +29,9 @@ export const PHILIPPINE_VOLCANO_PRESETS: VolcanoPreset[] = [
       windDirectionDeg: 238,
       windShearDeg: 25,
       eddyDiffusivityM2S: 3500,
+      pdcEngineEnabled: true,
+      pdcCollapseFractionPct: 0,
+      pdcBasalFriction: 0.14,
     },
     landmarks: [
       { name: 'Legazpi City', xKm: 7.5, zKm: 12.2 },
@@ -67,6 +70,9 @@ export const PHILIPPINE_VOLCANO_PRESETS: VolcanoPreset[] = [
       windDirectionDeg: 18,
       windShearDeg: -15,
       eddyDiffusivityM2S: 4200,
+      pdcEngineEnabled: true,
+      pdcCollapseFractionPct: 0,
+      pdcBasalFriction: 0.12,
     },
     landmarks: [
       { name: 'Tagaytay Ridge', xKm: -3.0, zKm: -12.5 },
@@ -90,7 +96,7 @@ export const PHILIPPINE_VOLCANO_PRESETS: VolcanoPreset[] = [
     volcanoType: 'Stratovolcano / 1991 Caldera',
     scenarioTitle: 'June 15, 1991 Climactic Ultraplinian (VEI 6)',
     scenarioSummary:
-      'Gas-rich dacite eruption (800 °C, 6.0 wt% H2O) penetrating deep into the tropical stratosphere with Typhoon Yunya rain-flushed aggregation (45%) & strong shear.',
+      'Gas-rich dacite eruption (800 °C, 6.0 wt% H2O) penetrating deep into the tropical stratosphere with Typhoon Yunya aggregation (45%). Schedule climactic valley-filling PDCs (45% mass) via Time File (pdc_pct) or the PDC slider.',
     waterLevel: 0.22,
     waterColor: 0x0a344c,
     defaultCameraPos: [-52, 42, 66],
@@ -107,6 +113,9 @@ export const PHILIPPINE_VOLCANO_PRESETS: VolcanoPreset[] = [
       windDirectionDeg: 245,
       windShearDeg: -55,
       eddyDiffusivityM2S: 7500,
+      pdcEngineEnabled: true,
+      pdcCollapseFractionPct: 0,
+      pdcBasalFriction: 0.07,
     },
     landmarks: [
       { name: 'Clark / Angeles', xKm: 25.0, zKm: 3.5 },
@@ -145,6 +154,9 @@ export const PHILIPPINE_VOLCANO_PRESETS: VolcanoPreset[] = [
       windDirectionDeg: 262,
       windShearDeg: 20,
       eddyDiffusivityM2S: 3200,
+      pdcEngineEnabled: true,
+      pdcCollapseFractionPct: 0,
+      pdcBasalFriction: 0.15,
     },
     landmarks: [
       { name: 'Canlaon City', xKm: 11.5, zKm: 2.5 },
@@ -182,6 +194,9 @@ export const PHILIPPINE_VOLCANO_PRESETS: VolcanoPreset[] = [
       windDirectionDeg: 295,
       windShearDeg: 18,
       eddyDiffusivityM2S: 2800,
+      pdcEngineEnabled: true,
+      pdcCollapseFractionPct: 0,
+      pdcBasalFriction: 0.16,
     },
     landmarks: [
       { name: 'Irosin', xKm: -6.5, zKm: 7.5 },
@@ -202,7 +217,7 @@ export const PHILIPPINE_VOLCANO_PRESETS: VolcanoPreset[] = [
     volcanoType: 'Island Stratovolcano / Dome Complex',
     scenarioTitle: '1951-Style Pelean / Vulcanian Eruption',
     scenarioSummary:
-      'Steep Camiguin dome volcano (880 °C, 3.0 wt% H2O). Lowering Gas wt% below ~1.6% triggers authentic hot-gas buoyancy failure & pyroclastic density current (PDC) collapse.',
+      'Steep Camiguin dome volcano (880 °C, 3.0 wt% H2O). Raising MER while lowering Gas wt% (or lowering magma temperature) crosses the Woods (1988) buoyancy-failure threshold and triggers pyroclastic density current (PDC) collapse.',
     waterLevel: 0.42,
     waterColor: 0x0a3d62,
     defaultCameraPos: [-34, 24, 44],
@@ -219,6 +234,9 @@ export const PHILIPPINE_VOLCANO_PRESETS: VolcanoPreset[] = [
       windDirectionDeg: 280,
       windShearDeg: 22,
       eddyDiffusivityM2S: 3200,
+      pdcEngineEnabled: true,
+      pdcCollapseFractionPct: 0,
+      pdcBasalFriction: 0.13,
     },
     landmarks: [
       { name: 'Mambajao', xKm: 5.5, zKm: -4.2 },

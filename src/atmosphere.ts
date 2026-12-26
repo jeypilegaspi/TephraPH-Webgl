@@ -101,36 +101,88 @@ export function computeClastDensityKgM3(phi: number): number {
 }
 
 /**
+ * Computes air mean free path (m) from dynamic viscosity, temperature, and barometric pressure
+ * (Jennings 1988; Seinfeld & Pandis 2006):
+ *   lambda = (mu / P) * sqrt(pi * R_d * T / 2)
+ */
+export function computeAirMeanFreePathM(
+  tempK: number,
+  pressurePa: number,
+  viscosityPaS: number
+): number {
+  const p = Math.max(1.0, pressurePa);
+  return (viscosityPaS / p) * Math.sqrt((Math.PI * R_DRY_AIR * Math.max(50, tempK)) / 2.0);
+}
+
+/**
+ * Cunningham slip correction factor C_c(Kn) for fine stratospheric ash at low barometric pressure
+ * (Allen & Raabe 1985; Seinfeld & Pandis 2006). Approaches 1.0 for coarse clasts / sea level.
+ */
+export function computeCunninghamSlipFactor(diameterM: number, meanFreePathM: number): number {
+  const kn = (2.0 * meanFreePathM) / Math.max(1e-7, diameterM);
+  if (kn < 1e-4) return 1.0;
+  return 1.0 + kn * (1.257 + 0.4 * Math.exp(-1.1 / kn));
+}
+
+// Ganser (1993) shape factors for angular isometric volcanic pyroclasts (sphericity Psi = 0.78,
+// consistent with FALL3D / Folch et al. 2009 & Wilson & Huang 1979 volcanic clast measurements).
+export const VOLCANIC_CLAST_SPHERICITY = 0.78;
+const GANSER_K1 = 1.0 / (1.0 / 3.0 + (2.0 / 3.0) * Math.pow(VOLCANIC_CLAST_SPHERICITY, -0.5));
+const GANSER_K2 = Math.pow(
+  10.0,
+  1.8148 * Math.pow(-Math.log10(VOLCANIC_CLAST_SPHERICITY), 0.5743)
+);
+
+/**
  * Solves terminal settling velocity (m/s) across Stokes, Intermediate, and Turbulent Newton regimes
- * using the Schiller-Naumann / Clift-Gauvin drag law adjusted for non-spherical volcanic clasts
- * (angular ash/pumice drag multiplier ~1.28, matching Bonadonna et al. 1998 & Ganser 1993).
+ * using the Ganser (1993) non-spherical volcanic pyroclast drag correlation with Cunningham slip
+ * correction at low stratospheric barometric pressure.
+ *
+ * Iterates to < 1e-4 relative convergence across all Reynolds numbers (Re 1e-5 to 1e5).
  */
 export function computeTerminalVelocityMs(
   diameterM: number,
   clastDensityKgM3: number,
   airDensityKgM3: number,
-  airViscosityPaS: number
+  airViscosityPaS: number,
+  airPressurePa?: number,
+  airTempK?: number
 ): number {
   const d = Math.max(1e-6, diameterM);
-  const deltaRho = Math.max(10, clastDensityKgM3 - airDensityKgM3);
+  const rhoA = Math.max(1e-4, airDensityKgM3);
+  const deltaRho = Math.max(10.0, clastDensityKgM3 - rhoA);
 
-  // Start with exact Stokes velocity as initial guess
-  const vStokes = (deltaRho * GRAVITY * d * d) / (18.0 * airViscosityPaS);
-  let v = Math.min(vStokes, 22.0);
-
-  // Fast 5-step Newton/fixed-point convergence across all Reynolds regimes (Re 1e-4 to 1e5)
-  const shapeFactor = 1.28; // Non-spherical volcanic pyroclast drag enhancement
-  const numer = (4.0 * deltaRho * GRAVITY * d) / (3.0 * airDensityKgM3);
-
-  for (let iter = 0; iter < 5; iter++) {
-    const re = Math.max(1e-5, (airDensityKgM3 * v * d) / airViscosityPaS);
-    const cdSphere =
-      (24.0 / re) * (1.0 + 0.15 * Math.pow(re, 0.687)) +
-      0.42 / (1.0 + 42500.0 * Math.pow(re, -1.16));
-    const cd = cdSphere * shapeFactor;
-    const vNext = Math.sqrt(numer / cd);
-    v = 0.5 * v + 0.5 * vNext;
+  // Apply Cunningham slip correction when pressure & temperature are supplied
+  let muEff = airViscosityPaS;
+  if (airPressurePa !== undefined && airTempK !== undefined) {
+    const lambdaM = computeAirMeanFreePathM(airTempK, airPressurePa, airViscosityPaS);
+    const slipCc = computeCunninghamSlipFactor(d, lambdaM);
+    muEff = airViscosityPaS / slipCc;
   }
 
-  return Math.max(0.015, Math.min(28.0, v));
+  // Exact Ganser Stokes-regime limit as initial guess: v_Stokes = K1 * deltaRho * g * d^2 / (18 * mu_eff)
+  const vStokes = (GANSER_K1 * deltaRho * GRAVITY * d * d) / (18.0 * muEff);
+  const numer = (4.0 * deltaRho * GRAVITY * d) / (3.0 * rhoA);
+  // Turbulent Newton-regime limit as upper initial bracket: C_D -> 0.4305 * K2
+  const vNewton = Math.sqrt(numer / (0.4305 * GANSER_K2));
+  let v = Math.min(vStokes, vNewton);
+
+  const k1k2 = GANSER_K1 * GANSER_K2;
+  for (let iter = 0; iter < 24; iter++) {
+    const re = Math.max(1e-7, (rhoA * v * d) / muEff);
+    const reG = re * k1k2;
+    const cd =
+      GANSER_K2 *
+      ((24.0 / reG) * (1.0 + 0.1118 * Math.pow(reG, 0.6567)) +
+        0.4305 / (1.0 + 3305.0 / reG));
+    const vNext = Math.sqrt(numer / cd);
+    const next = 0.5 * v + 0.5 * vNext;
+    if (Math.abs(vNext - v) <= 1e-4 * Math.max(1e-4, next)) {
+      v = vNext;
+      break;
+    }
+    v = next;
+  }
+
+  return Math.max(1e-4, Math.min(120.0, v));
 }

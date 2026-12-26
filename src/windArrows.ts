@@ -12,10 +12,10 @@ export function sampleWindVectorKmPerMin(
   out: THREE.Vector3,
   useNaturalGusts = true
 ): THREE.Vector3 {
-  // Tropical Philippine upper-tropospheric jet peaks near 14.5 - 15.5 km ASL
-  // (just beneath the ~16.5 km tropical tropopause), tapering into lower stratosphere
+  // Tropical Philippine upper-tropospheric jet peaks at 1.00x windSpeedMs near 15 km ASL
+  // (just beneath the ~16.5 km tropical tropopause), tapering toward surface (~0.26x) and stratosphere
   const z = Math.max(0, altitudeKmASL);
-  const jetFactor = 0.28 + 0.92 * Math.exp(-Math.pow((z - 15.0) / 8.5, 2));
+  const jetFactor = 0.23 + 0.77 * Math.exp(-Math.pow((z - 15.0) / 8.5, 2));
   const gustMod = useNaturalGusts
     ? 1.0 + 0.1 * Math.sin(simMinutes * 0.065 + z * 0.25)
     : 1.0;
@@ -31,7 +31,7 @@ export function sampleWindVectorKmPerMin(
     params.windDirectionDeg + params.windShearDeg * altRatio + temporalShiftDeg
   );
 
-  // Meteorological azimuth: 0° = North (-Z), 90° = East (+X)
+  // Downwind transport azimuth (blowing TOWARD): 0° = North (-Z), 90° = East (+X)
   const vx = Math.sin(azimuthRad) * speedKmPerMin;
   const vz = -Math.cos(azimuthRad) * speedKmPerMin;
 

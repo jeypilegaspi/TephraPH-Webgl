@@ -31,8 +31,27 @@
             <span>Est. Thickness</span>
             <strong id="inspect-thick">0.0 mm</strong>
           </div>
+          <div class="inspector-row hidden" id="inspect-pdc-row">
+            <span>PDC Valley Fill</span>
+            <strong id="inspect-pdc">0.0 m</strong>
+          </div>
         </div>
         <div class="inspector-hazard" id="inspect-hazard">No measurable ashfall</div>
+      </div>
+
+      <div class="ruler-hud-bar" id="ruler-hud-bar">
+        <button id="btn-toggle-ruler-hud" class="hud-pill active" type="button" title="Show or hide the 3D Holographic Altitude Ruler">
+          <span class="hud-pill-dot"></span>
+          <span id="lbl-toggle-ruler-hud">Hide Ruler</span>
+        </button>
+        <button id="btn-clamp-ruler-hud" class="hud-pill" type="button" title="Click anywhere on terrain or sea to clamp the ruler (or Shift+Click anytime)">
+          ⊕ Clamp
+        </button>
+      </div>
+
+      <div class="clamp-mode-banner hidden" id="clamp-mode-banner">
+        <span class="clamp-dot"></span>
+        <span>Click anywhere on terrain or sea to clamp Holographic Altitude Ruler · Drag to orbit · Esc to cancel</span>
       </div>
 
       <div class="drop-overlay hidden" id="drop-overlay">
@@ -145,6 +164,7 @@
                 <span class="leg-h">Height</span>
                 <span class="leg-mer">MER</span>
                 <span class="leg-wind">Wind</span>
+                <span class="leg-pdc">PDC %</span>
               </div>
               <div class="rates-grid">
                 <div><span>dH/dt</span><strong id="rate-h">0.00 km/m</strong></div>
@@ -192,6 +212,27 @@
             </label>
           </section>
 
+          <section class="control-group pdc-group">
+            <h3>Pyroclastic Flow (PDC) Engine</h3>
+            <label class="toggle-row">
+              <input type="checkbox" id="toggle-pdc-engine" checked />
+              <span>Dedicated Voellmy–Salm PDC Solver</span>
+            </label>
+            <div class="physics-telemetry pdc-telemetry" id="pdc-telemetry">
+              <div><span>Max PDC Runout</span><strong id="pdc-runout">0.0 km</strong></div>
+              <div><span>Peak Valley Fill</span><strong id="pdc-fill">0.0 m</strong></div>
+              <div><span>Lahar Source Vol.</span><strong id="pdc-vol">0.00 km³</strong></div>
+            </div>
+            <label class="slider-row">
+              <span>Partial Collapse (PDC %) <strong id="val-pdc-frac">0%</strong></span>
+              <input type="range" id="param-pdc-frac" min="0" max="100" step="1" value="0" />
+            </label>
+            <label class="slider-row">
+              <span>Basal Friction μ <strong id="val-pdc-mu">0.140</strong></span>
+              <input type="range" id="param-pdc-mu" min="0.05" max="0.25" step="0.005" value="0.14" />
+            </label>
+          </section>
+
           <section class="control-group">
             <h3>4D Tropical Wind &amp; Diffusion</h3>
             <label class="slider-row">
@@ -230,6 +271,23 @@
               <input type="checkbox" id="toggle-wind-vectors" checked />
               <span>3D Wind Field Arrows</span>
             </label>
+            <label class="toggle-row">
+              <input type="checkbox" id="toggle-altitude-ruler" checked />
+              <span>Holographic Altitude Ruler</span>
+            </label>
+            <div class="ruler-controls" id="ruler-controls">
+              <div class="import-secondary-actions">
+                <button id="btn-clamp-ruler" class="btn accent-outline small" type="button" title="Click anywhere on the 3D map to clamp the vertical holographic altitude ruler (or Shift+Click anytime)">
+                  ⊕ Clamp Anywhere
+                </button>
+                <button id="btn-snap-ruler-vent" class="btn secondary small" type="button" title="Snap ruler back to the volcano vent summit">
+                  Snap to Vent
+                </button>
+              </div>
+              <div class="ruler-status" id="ruler-status">
+                Clamped: Vent Summit · Tip: Shift+Click map
+              </div>
+            </div>
             <label class="toggle-row">
               <input type="checkbox" id="toggle-landmarks" checked />
               <span>Nearby Towns &amp; Landmarks</span>
