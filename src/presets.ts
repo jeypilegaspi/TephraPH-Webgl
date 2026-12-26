@@ -82,7 +82,7 @@ export const PHILIPPINE_VOLCANO_PRESETS: VolcanoPreset[] = [
     volcanoType: 'Caldera & Tuff Cone (Volcano Island)',
     scenarioTitle: 'Jan 2020 Phreatomagmatic Plume',
     scenarioSummary:
-      'Steam-rich phreatomagmatic eruption (850 °C, 6.0 wt% vapor) inside Taal Lake caldera with wet aggregation (35%), Tanay 98433 NNE upper-level jet (26 m/s), and base surges (25%, mu=0.126) across Volcano Island, Tagaytay, Cavite & Metro Manila.',
+      'Andesitic phreatomagmatic eruption (assumed 850 °C, 6.0 wt% effective crater-lake vapor) inside Taal Lake caldera with wet aggregation (35%), Tanay 98433 NNE upper-level jet (26 m/s), and base surges (25%, mu=0.126) across Volcano Island, Tagaytay, Cavite & Metro Manila.',
     waterLevel: 0.58,
     waterColor: 0x0e4d64,
     params: {
