@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import {
   DEPOSIT_GRID_RES,
+  NEAR_DEPOSIT_GRID_RES,
+  NEAR_DEPOSIT_SPAN_KM,
   SimulationParams,
   SimulationStats,
   VolcanoPreset,
@@ -10,11 +12,12 @@ import {
 } from './types';
 import { PHILIPPINE_VOLCANO_PRESETS } from './presets';
 import { VolcanicTerrain } from './terrain';
-import { CONTOUR_LEVELS, sampleDepositGrid } from './contours';
+import { CONTOUR_LEVELS, sampleNestedDepositGrid } from './contours';
 import { latLonToWorldKm } from './depositImport';
 
 const HALF_WORLD_X = WORLD_WIDTH_KM * 0.5;
 const HALF_WORLD_Z = WORLD_HEIGHT_KM * 0.5;
+const NEAR_HALF_SPAN_KM = NEAR_DEPOSIT_SPAN_KM * 0.5;
 
 export interface RasterViewBoundsKm {
   xMin: number;
@@ -34,7 +37,8 @@ export interface RasterViewBoundsKm {
 export function computeDepositBoundsKm(
   depositGrid: Float32Array,
   ventXKm: number,
-  ventZKm: number
+  ventZKm: number,
+  nearDepositGrid?: Float32Array | null
 ): RasterViewBoundsKm {
   const n = DEPOSIT_GRID_RES;
   const cellXKm = WORLD_WIDTH_KM / (n - 1);
@@ -57,6 +61,27 @@ export function computeDepositBoundsKm(
         if (zKm < minZ) minZ = zKm;
         if (zKm > maxZ) maxZ = zKm;
         hasDeposits = true;
+      }
+    }
+  }
+
+  if (nearDepositGrid) {
+    const nNear = NEAR_DEPOSIT_GRID_RES;
+    const nearCellKm = NEAR_DEPOSIT_SPAN_KM / (nNear - 1);
+    const originX = ventXKm - NEAR_HALF_SPAN_KM;
+    const originZ = ventZKm - NEAR_HALF_SPAN_KM;
+    for (let gz = 0; gz < nNear; gz++) {
+      const row = gz * nNear;
+      const zKm = originZ + gz * nearCellKm;
+      for (let gx = 0; gx < nNear; gx++) {
+        if (nearDepositGrid[row + gx] >= 0.12) {
+          const xKm = originX + gx * nearCellKm;
+          if (xKm < minX) minX = xKm;
+          if (xKm > maxX) maxX = xKm;
+          if (zKm < minZ) minZ = zKm;
+          if (zKm > maxZ) maxZ = zKm;
+          hasDeposits = true;
+        }
       }
     }
   }
@@ -388,10 +413,11 @@ export function buildTopDownRasterMapCanvas(
   params: SimulationParams,
   stats: SimulationStats,
   simTimeText: string,
-  importedName: string | null
+  importedName: string | null,
+  nearDepositGrid?: Float32Array | null
 ): HTMLCanvasElement {
   const [ventX, ventZ] = terrain.getVentWorldXZ();
-  const bounds = computeDepositBoundsKm(depositGrid, ventX, ventZ);
+  const bounds = computeDepositBoundsKm(depositGrid, ventX, ventZ, nearDepositGrid);
 
   const mapW = 1024;
   const mapH = Math.round(mapW * (bounds.spanZKm / bounds.spanXKm)); // 1:1 isotropic km
@@ -470,8 +496,8 @@ export function buildTopDownRasterMapCanvas(
         b = Math.min(255, b * shade);
       }
 
-      // Blend tephra isopach heatmap
-      const load = sampleDepositGrid(depositGrid, xKm, zKm);
+      // Blend tephra isopach heatmap (seamlessly samples 468.75 m near-vent nest when available)
+      const load = sampleNestedDepositGrid(depositGrid, nearDepositGrid, ventX, ventZ, xKm, zKm);
       if (load >= 0.12) {
         const [dr, dg, db, da] = depositToRgbAlpha(load);
         r = r * (1 - da) + dr * da;
@@ -564,14 +590,60 @@ export function buildTopDownRasterMapCanvas(
   ctx.restore();
 
   // 4. Crisp 2D Marching Squares Isopach Contour Lines + Labels within zoomed bounds
-  const n = DEPOSIT_GRID_RES;
-  const cellXKm = WORLD_WIDTH_KM / (n - 1);
-  const cellZKm = WORLD_HEIGHT_KM / (n - 1);
+  //    When nearDepositGrid is provided, evaluate a view-aligned 257x257 nested field over the
+  //    zoomed viewport so proximal contours preserve full 468.75 m detail with zero seam.
+  let cGrid: Float32Array;
+  let cCols: number;
+  let cRows: number;
+  let cOriginX: number;
+  let cOriginZ: number;
+  let cCellXKm: number;
+  let cCellZKm: number;
+  let gxMin: number;
+  let gxMax: number;
+  let gzMin: number;
+  let gzMax: number;
 
-  const gxMin = Math.max(0, Math.floor((bounds.xMin + HALF_WORLD_X) / cellXKm) - 1);
-  const gxMax = Math.min(n - 2, Math.ceil((bounds.xMax + HALF_WORLD_X) / cellXKm) + 1);
-  const gzMin = Math.max(0, Math.floor((bounds.zMin + HALF_WORLD_Z) / cellZKm) - 1);
-  const gzMax = Math.min(n - 2, Math.ceil((bounds.zMax + HALF_WORLD_Z) / cellZKm) + 1);
+  if (nearDepositGrid) {
+    cCols = 257;
+    cRows = Math.max(65, Math.round((cCols - 1) * (bounds.spanZKm / bounds.spanXKm)) + 1);
+    cOriginX = bounds.xMin;
+    cOriginZ = bounds.zMin;
+    cCellXKm = bounds.spanXKm / (cCols - 1);
+    cCellZKm = bounds.spanZKm / (cRows - 1);
+    cGrid = new Float32Array(cCols * cRows);
+    for (let gz = 0; gz < cRows; gz++) {
+      const zKm = cOriginZ + gz * cCellZKm;
+      const row = gz * cCols;
+      for (let gx = 0; gx < cCols; gx++) {
+        const xKm = cOriginX + gx * cCellXKm;
+        cGrid[row + gx] = sampleNestedDepositGrid(
+          depositGrid,
+          nearDepositGrid,
+          ventX,
+          ventZ,
+          xKm,
+          zKm
+        );
+      }
+    }
+    gxMin = 0;
+    gxMax = cCols - 2;
+    gzMin = 0;
+    gzMax = cRows - 2;
+  } else {
+    cCols = DEPOSIT_GRID_RES;
+    cRows = DEPOSIT_GRID_RES;
+    cOriginX = -HALF_WORLD_X;
+    cOriginZ = -HALF_WORLD_Z;
+    cCellXKm = WORLD_WIDTH_KM / (cCols - 1);
+    cCellZKm = WORLD_HEIGHT_KM / (cRows - 1);
+    cGrid = depositGrid;
+    gxMin = Math.max(0, Math.floor((bounds.xMin + HALF_WORLD_X) / cCellXKm) - 1);
+    gxMax = Math.min(cCols - 2, Math.ceil((bounds.xMax + HALF_WORLD_X) / cCellXKm) + 1);
+    gzMin = Math.max(0, Math.floor((bounds.zMin + HALF_WORLD_Z) / cCellZKm) - 1);
+    gzMax = Math.min(cRows - 2, Math.ceil((bounds.zMax + HALF_WORLD_Z) / cCellZKm) + 1);
+  }
 
   const interpEdge = (
     edge: number,
@@ -583,19 +655,19 @@ export function buildTopDownRasterMapCanvas(
     v01: number,
     thr: number
   ): [number, number] => {
-    const x0 = -HALF_WORLD_X + gx * cellXKm;
-    const z0 = -HALF_WORLD_Z + gz * cellZKm;
+    const x0 = cOriginX + gx * cCellXKm;
+    const z0 = cOriginZ + gz * cCellZKm;
     const frac = (a: number, b: number) =>
       Math.abs(b - a) < 1e-6 ? 0.5 : THREE.MathUtils.clamp((thr - a) / (b - a), 0, 1);
     switch (edge) {
       case 0:
-        return [x0 + frac(v00, v10) * cellXKm, z0];
+        return [x0 + frac(v00, v10) * cCellXKm, z0];
       case 1:
-        return [x0 + cellXKm, z0 + frac(v10, v11) * cellZKm];
+        return [x0 + cCellXKm, z0 + frac(v10, v11) * cCellZKm];
       case 2:
-        return [x0 + frac(v01, v11) * cellXKm, z0 + cellZKm];
+        return [x0 + frac(v01, v11) * cCellXKm, z0 + cCellZKm];
       default:
-        return [x0, z0 + frac(v00, v01) * cellZKm];
+        return [x0, z0 + frac(v00, v01) * cCellZKm];
     }
   };
 
@@ -611,13 +683,13 @@ export function buildTopDownRasterMapCanvas(
     let bestDistSq = -1;
 
     for (let gz = gzMin; gz <= gzMax; gz++) {
-      const row0 = gz * n;
-      const row1 = (gz + 1) * n;
+      const row0 = gz * cCols;
+      const row1 = (gz + 1) * cCols;
       for (let gx = gxMin; gx <= gxMax; gx++) {
-        const v00 = depositGrid[row0 + gx];
-        const v10 = depositGrid[row0 + gx + 1];
-        const v11 = depositGrid[row1 + gx + 1];
-        const v01 = depositGrid[row1 + gx];
+        const v00 = cGrid[row0 + gx];
+        const v10 = cGrid[row0 + gx + 1];
+        const v11 = cGrid[row1 + gx + 1];
+        const v01 = cGrid[row1 + gx];
 
         const mask =
           (v00 >= thr ? 8 : 0) |
@@ -803,7 +875,8 @@ export function exportTopDownRasterMapPng(
   params: SimulationParams,
   stats: SimulationStats,
   simTimeText: string,
-  importedName: string | null
+  importedName: string | null,
+  nearDepositGrid?: Float32Array | null
 ): void {
   const out = buildTopDownRasterMapCanvas(
     terrain,
@@ -812,7 +885,8 @@ export function exportTopDownRasterMapPng(
     params,
     stats,
     simTimeText,
-    importedName
+    importedName,
+    nearDepositGrid
   );
   downloadCanvasAsPng(out, `tephraph_${preset.id}_raster_map.png`);
 }

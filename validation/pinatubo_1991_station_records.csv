@@ -1,0 +1,60 @@
+site_id,location_name,sector,lat,lon,thickness_cm,thickness_range_cm,mass_kg_m2,md_phi_base,sorting_sigma_phi,max_pumice_cm,source
+BUAG_MAX,West of Marella River (Buag - Layer C Max),On-land Proximal SW,15.0680,120.2850,33.0,33.0,363.0,,,2.0+,Paladio-Melosantos et al. 1996 Fig. 4B & 7
+GUMAIN,North side of Gumain River (9 km SE),On-land Proximal SE,15.0750,120.4220,32.0,31.0-32.0,352.0,,,,Paladio-Melosantos et al. 1996 Fig. 4C & 7
+BAGANG,North of Mount Bagang (Upper Marella),On-land Proximal SSW,15.0150,120.2680,30.0,30.0,330.0,,,,Paladio-Melosantos et al. 1996 Fig. 7
+KAK,Sitio Upper Kakilingan San Marcelino (13 km SSW),On-land Proximal SSW,15.0420,120.2850,27.0,27.0,297.0,,,,Paladio-Melosantos et al. 1996 Fig. 1 & 7
+KLN_12,Kakilingan / Marella (KLN 12C1-C4),On-land Proximal SSW,15.0120,120.2830,25.0,25.0,275.0,0.11,1.18,,Paladio-Melosantos et al. 1996 Table 2 & Fig. 7
+MGS_10,Maraunot / Balin Baquero (MGS 10C1-C2),On-land Proximal WNW,15.1900,120.2150,23.0,15.0-23.0,253.0,-1.11,1.93,9.8,Paladio-Melosantos et al. 1996 Table 2 & Fig. 7
+PASBUL,Pasbul (Porac/Gumain SE),On-land Medial SE,15.0480,120.4530,22.0,22.0,242.0,,,,Paladio-Melosantos et al. 1996 Fig. 7
+CAP_8,Castillejos (CAP 8C1-C3; 27 km SW),On-land Medial SW,14.9480,120.2000,20.0,14.0-21.5,220.0,-0.38,1.40,3.9,Paladio-Melosantos et al. 1996 Table 2 & Spence et al. 1996
+PSG_11,Mouth of Pasig River Canyon (15 km E),On-land Medial E,15.1380,120.4880,18.0,15.0-18.0,198.0,-0.58,1.55,4.1,Paladio-Melosantos et al. 1996 Fig. 4D & Table 2
+PTA_2,Porac / Pampanga SW (PTA 2C1-C2),On-land Medial SE,15.0550,120.5020,18.0,18.0,198.0,0.11,1.46,4.4,Paladio-Melosantos et al. 1996 Table 2 & Fig. 7
+LLC_6,North of San Felipe (LLC 6C1-C3),On-land Medial W,15.0950,120.0580,18.0,10.5-18.0,198.0,-0.50,1.36,2.5,Paladio-Melosantos et al. 1996 Table 2 & Fig. 7
+SNZ,San Narciso Zambales (32 km WSW),On-land Medial WSW,15.0150,120.0780,18.0,12.0-18.0,198.0,0.71,1.24,,Paladio-Melosantos et al. 1996 Fig. 4A & Table 2
+SMZ,San Marcelino Zambales (SMZ C),On-land Medial SW,14.9760,120.1560,17.0,15.5-17.2,187.0,0.71,1.03,,Paladio-Melosantos et al. 1996 Table 2 & Fig. 7
+BASA,Basa Air Base / Floridablanca,On-land Medial SE,14.9860,120.4930,16.5,16.5,181.5,,,,Paladio-Melosantos et al. 1996 Fig. 7
+SAZ,San Antonio Zambales (SAZ C),On-land Medial SW,14.9460,120.0880,16.0,13.0-16.8,176.0,1.13,1.11,2.9,Paladio-Melosantos et al. 1996 Table 2 & Fig. 7
+OLONGAPO,Olongapo City,On-land Medial SSW,14.8290,120.2830,16.0,12.5-22.0,176.0,,,,Paladio-Melosantos et al. 1996 Fig. 7 & Spence et al. 1996
+SAN_FELIPE,San Felipe Zambales,On-land Medial W,15.0610,120.0680,15.6,14.5-19.0,171.6,,,,Paladio-Melosantos et al. 1996 Fig. 7
+PRC_1,Porac Town (PRC 1C),On-land Medial ESE,15.0710,120.5420,15.0,15.0-17.5,165.0,0.33,1.33,3.0,Paladio-Melosantos et al. 1996 Table 2 & Fig. 7
+CAB_1,Clark Air Base SW (CAB 1C),On-land Medial ENE,15.1780,120.5150,15.0,12.0-15.0,165.0,0.19,1.68,2.5,Paladio-Melosantos et al. 1996 Table 2 & Fig. 7
+SUBIC_NAS,Subic Bay Naval Station / Cubi Point (39 km SSW),On-land Medial SSW,14.8150,120.2820,15.0,11.5-16.0,165.0,,,5.0,Paladio-Melosantos et al. 1996 Fig. 7 & Oswalt et al. 1996
+SILANGUIN,Port Silanguin Zambales,On-land Medial SW,14.7700,120.1200,13.9,13.9,152.9,,,,Paladio-Melosantos et al. 1996 Fig. 7
+CABANGAN,Cabangan Zambales,On-land Medial W,15.1610,120.0560,13.4,9.7-17.0,147.4,,,,Paladio-Melosantos et al. 1996 Fig. 7
+POONBATO,Poonbato Botolan,On-land Medial WNW,15.2580,120.1750,11.0,11.0,121.0,,,,Paladio-Melosantos et al. 1996 Fig. 7
+CAB_2,Clark Air Base N (CAB 2C),On-land Medial ENE,15.2080,120.5420,10.0,5.0-10.0,110.0,0.20,1.58,3.9,Paladio-Melosantos et al. 1996 Table 2 & Fig. 7
+CROW_VALLEY,Crow Valley (N sector),On-land Medial N,15.2650,120.3650,10.0,10.0,110.0,,,,Paladio-Melosantos et al. 1996 Fig. 7
+ANGELES,Angeles City,On-land Medial E,15.1450,120.5890,9.0,5.8-9.0,99.0,,,,Paladio-Melosantos et al. 1996 Fig. 7
+DINALUPIHAN,Dinalupihan Bataan,On-land Medial SSE,14.8780,120.4640,8.0,7.4-9.0,88.0,,,,Paladio-Melosantos et al. 1996 Fig. 7
+STA_JULIANA,Santa Juliana Capas,On-land Medial NNE,15.3250,120.4250,6.9,6.9-9.0,75.9,,,,Paladio-Melosantos et al. 1996 Fig. 7
+BOTOLAN,Botolan Zambales,On-land Medial WNW,15.2890,120.0250,6.0,6.0,66.0,,,,Paladio-Melosantos et al. 1996 Fig. 7
+DAU,Dau Mabalacat,On-land Medial E,15.1750,120.5880,5.8,5.8,63.8,,,,Paladio-Melosantos et al. 1996 Fig. 7
+SAN_JUAN,San Juan Botolan,On-land Medial WNW,15.2880,120.0750,5.5,3.8-7.0,60.5,,,,Paladio-Melosantos et al. 1996 Fig. 7
+STA_RITA,Santa Rita Pampanga,On-land Distal ESE,15.0000,120.6150,5.0,4.5-5.5,55.0,,,,Paladio-Melosantos et al. 1996 Fig. 7
+LUBAO,Lubao Pampanga,On-land Distal SE,14.9400,120.6010,5.0,5.0,55.0,,,,Paladio-Melosantos et al. 1996 Fig. 7
+HERMOSA,Hermosa Bataan,On-land Distal SSE,14.8320,120.5060,5.0,5.0,55.0,,,,Paladio-Melosantos et al. 1996 Fig. 7
+ORANI,Orani Bataan,On-land Distal SSE,14.8010,120.5380,4.5,3.8-5.1,49.5,,,,Paladio-Melosantos et al. 1996 Fig. 7
+SAMAL,Samal Bataan,On-land Distal SSE,14.7680,120.5420,4.5,4.5,49.5,,,,Paladio-Melosantos et al. 1996 Fig. 7
+MABALACAT,Mabalacat Pampanga,On-land Distal ENE,15.2230,120.5730,4.0,4.0,44.0,,,,Paladio-Melosantos et al. 1996 Fig. 7
+GUAGUA,Guagua Pampanga,On-land Distal SE,14.9660,120.6330,4.0,3.5-4.5,44.0,,,,Paladio-Melosantos et al. 1996 Fig. 7
+BACOLOR,Bacolor Pampanga,On-land Distal ESE,14.9980,120.6540,3.3,3.3,36.3,,,,Paladio-Melosantos et al. 1996 Fig. 7
+MAGALANG,Magalang Pampanga,On-land Distal ENE,15.2140,120.6600,3.0,2.0-4.0,33.0,,,,Paladio-Melosantos et al. 1996 Fig. 7
+SAN_FERNANDO,San Fernando Pampanga,On-land Distal ESE,15.0290,120.6900,2.5,2.0-3.0,27.5,,,,Paladio-Melosantos et al. 1996 Fig. 7
+BAMBAN,Bamban Tarlac,On-land Distal NE,15.2760,120.5660,1.5,1.5,16.5,,,,Paladio-Melosantos et al. 1996 Fig. 7
+CAPAS,Capas Tarlac,On-land Distal NE,15.3310,120.5900,1.5,1.0-2.0,16.5,,,,Paladio-Melosantos et al. 1996 Fig. 7
+MEXICO,Mexico Pampanga,On-land Distal ESE,15.0640,120.7200,1.5,1.0-2.3,16.5,,,,Paladio-Melosantos et al. 1996 Fig. 7
+CALUMPIT,Calumpit Bulacan,On-land Distal SE,14.9160,120.7660,1.2,1.0-1.5,13.2,,,,Paladio-Melosantos et al. 1996 Fig. 7
+STA_ANA,Santa Ana Pampanga,On-land Distal E,15.0950,120.7670,0.8,0.5-1.2,8.8,,,,Paladio-Melosantos et al. 1996 Fig. 7
+TARLAC,Tarlac City,On-land Distal NNE,15.4800,120.5980,0.5,0.3-0.7,5.5,,,,Paladio-Melosantos et al. 1996 Fig. 7
+MANILA,Metro Manila (95 km SE),On-land Distal SE,14.5990,120.9840,0.4,0.4,4.4,,,,Paladio-Melosantos et al. 1996 Text
+SCS_17921_1,South China Sea Core 1 (17921-1; depth 2507 m),Marine Offshore W,14.9117,119.5383,6.2,6.2,68.2,,,,Wiesner & Wang 1996 Table 1
+SCS_17920_1,South China Sea Core 2 (17920-1; depth 2507 m),Marine Offshore WSW,14.5850,119.7517,6.0,6.0,66.0,,,,Wiesner & Wang 1996 Table 1
+SCS_17922_1,South China Sea Core 3 (17922-1; depth 4221 m),Marine Distal W,15.4167,117.4583,2.0,2.0,22.0,,,,Wiesner & Wang 1996 Table 1
+SCS_17923_1,South China Sea Core 4 (17923-1; depth 1839 m),Marine Distal W,15.1383,117.4200,2.1,2.1,23.1,,,,Wiesner & Wang 1996 Table 1
+SCS_17953_2,South China Sea Core 5 (17953-2; depth 4309 m),Marine Distal WSW,14.5967,115.1433,0.8,0.8,8.8,,,,Wiesner & Wang 1996 Table 1
+SCS_17953_3,South China Sea Core 6 (17953-3; depth 4307 m),Marine Distal WSW,14.5500,115.1433,0.8,0.8,8.8,,,,Wiesner & Wang 1996 Table 1
+SCS_C_TRAP,South China Sea Sediment Trap SCS-C (586 km WSW; 1190 & 3730 m),Marine Distal WSW,14.6017,115.1067,0.8,0.8,9.0,3.5,,,Wiesner & Wang 1996 Table 1 (bimodal 11 & 88 um)
+SCS_17954_1,South China Sea Core 7 (17954-1; depth 1517 m),Marine Far-Distal W,14.7583,111.5267,0.05,<0.1,0.55,,,,Wiesner & Wang 1996 Table 1
+SCS_17955_1,South China Sea Core 8 (17955-1; depth 2404 m),Marine Far-Distal WSW,14.1217,112.1767,0.1,0.1,1.1,,,,Wiesner & Wang 1996 Table 1
+SCS_17956_1,South China Sea Core 9 (17956-1; depth 3387 m),Marine Far-Distal WSW,13.8483,112.5883,0.1,0.1,1.1,,,,Wiesner & Wang 1996 Table 1
+SCS_17958_1,South China Sea Core 10 (17958-1; depth 2581 m),Marine Far-Distal SW,11.6183,115.0817,0.1,0.1,1.1,,,,Wiesner & Wang 1996 Table 1

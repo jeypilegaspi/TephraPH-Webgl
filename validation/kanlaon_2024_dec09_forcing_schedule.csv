@@ -1,0 +1,19 @@
+# Mount Kanlaon — December 9, 2024 Explosive Vulcanian Eruption (15:03 PHT, 3 min 55 s active + 56 min ash drift)
+# Ready to import into TephraPH WebGL ("Time-Variable Forcing" -> Load CSV).
+#
+# CALIBRATED SHORT-DURATION VULCANIAN SCHEDULE (verified via solveHotGasPlume & Hermite integration):
+#   - T = 0 min corresponds to 15:03 PHT (07:03 UTC) on December 9, 2024 (PHIVOLCS: 3 min 55 s explosive eruption).
+#   - Peak MER = 0.012 (1.2 x 10^5 kg/s) with lithic-rich phreato-Vulcanian conduit plug mixture (760 C, 2.0 wt% H2O)
+#     solves directly to Top = 6.47 km ASL (Full) / 6.13 km ASL (Convective after 45% PDC) in solveHotGasPlume,
+#     matching the observed 4.0 km column above 2.465 km summit (~6.5 km ASL) drifting WSW over La Castellana,
+#     La Carlota, and Bago City.
+#   - PDCs descended 2.0–3.4 km down south-southeastern slopes toward Brgy. Masolog, La Castellana (pdc_pct = 35–45%, pdc_mu = 0.16).
+#   - Winds calibrated to ERA5 2024-12-09 14:00–16:00 PHT & Mactan WMO 98646 upper-tropospheric jet (20 m/s peak at 15 km
+#     yields ~6.4–9.5 m/s steady easterlies across 2.5–6.5 km ASL blowing TOWARD 265–267 deg WSW, RH = 84–88%, precip = 0.4 mm/h).
+time_min,column_height_km,mer,mean_phi,magma_temp_c,gas_wt_pct,wet_agg_pct,wind_speed_ms,wind_dir_deg,wind_shear_deg,eddy_diffusivity_m2s,suzuki_a,ftt_sec,pdc_pct,pdc_mu,rh_pct,precip_mm_hr
+0,1.8,0.011,2.0,760,2.0,25,20,265,10,2800,2.6,3600,35,0.16,84,0.4
+1.0,4.0,0.012,1.9,760,2.0,25,20,266,10,2800,2.6,3600,45,0.16,84,0.4
+3.0,3.6,0.011,2.0,760,2.0,25,20,266,10,2800,2.6,3600,38,0.16,85,0.4
+3.9,2.4,0.011,2.1,760,2.0,25,20,267,10,2800,2.6,3600,35,0.16,86,0.4
+4.0,0.8,0.0,2.2,760,2.0,25,20,267,10,2800,2.6,3600,0,0.16,86,0.4
+60,0.5,0.0,2.2,760,2.0,25,20,267,10,2800,2.6,3600,0,0.16,88,0.4

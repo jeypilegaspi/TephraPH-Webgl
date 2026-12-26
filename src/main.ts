@@ -377,11 +377,26 @@ function main(): void {
     return simulation.depositGrid;
   };
 
+  const getActiveNearDepositGrid = (): Float32Array | null => {
+    if (importedDeposit) return null;
+    if (depositLayerMode === 'dry') return simulation.nearDryDepositGrid;
+    if (depositLayerMode === 'wet') return simulation.nearWetDepositGrid;
+    if (depositLayerMode === 'pdc') return simulation.pdcEngine.getNearPdcDepositGrid();
+    return simulation.nearDepositGrid;
+  };
+
   const refreshDepositVisuals = (rebuildContours = true): void => {
     const grid = getActiveDepositGrid();
-    terrain.updateIsopachTexture(grid);
+    const nearGrid = getActiveNearDepositGrid();
+    terrain.updateIsopachTexture(grid, nearGrid);
     if (rebuildContours) {
-      contours.update(grid, (x, z) => terrain.sampleSurfaceY(x, z), terrain.getVentWorldXZ());
+      contours.update(
+        grid,
+        (x, z) => terrain.sampleSurfaceY(x, z),
+        terrain.getVentWorldXZ(),
+        undefined,
+        nearGrid
+      );
     }
   };
 
@@ -795,7 +810,9 @@ function main(): void {
       contours.update(
         getActiveDepositGrid(),
         (x, z) => terrain.sampleSurfaceY(x, z),
-        terrain.getVentWorldXZ()
+        terrain.getVentWorldXZ(),
+        undefined,
+        getActiveNearDepositGrid()
       );
     }
   );
@@ -1133,7 +1150,8 @@ function main(): void {
       currentParams,
       effectiveStats,
       formatSimTime(stats.simMinutes),
-      importedDeposit?.fileName ?? null
+      importedDeposit?.fileName ?? null,
+      getActiveNearDepositGrid()
     );
   });
 
@@ -1318,19 +1336,21 @@ function main(): void {
     const distKm = Math.hypot(dx, dz);
     const bearingDeg = ((Math.atan2(dx, -dz) * 180) / Math.PI + 360) % 360;
 
-    const depositKgM2 = sampleDepositGrid(getActiveDepositGrid(), xKm, zKm);
+    const depositKgM2 = importedDeposit
+      ? sampleDepositGrid(importedDeposit.grid, xKm, zKm)
+      : simulation.sampleDepositAtWorldKm(xKm, zKm, depositLayerMode);
     const dryKgM2 = importedDeposit
       ? 0
-      : sampleDepositGrid(simulation.dryDepositGrid, xKm, zKm);
+      : simulation.sampleDepositAtWorldKm(xKm, zKm, 'dry');
     const wetKgM2 = importedDeposit
       ? 0
-      : sampleDepositGrid(simulation.wetDepositGrid, xKm, zKm);
+      : simulation.sampleDepositAtWorldKm(xKm, zKm, 'wet');
     const airfallKgM2 = importedDeposit
       ? 0
-      : sampleDepositGrid(simulation.tephraFallGrid, xKm, zKm);
+      : simulation.sampleAirfallAtWorldKm(xKm, zKm);
     const pdcFillM = importedDeposit
       ? 0
-      : simulation.pdcEngine.sampleIgnimbriteThicknessM(xKm, zKm);
+      : simulation.pdcEngine.sampleFillMetersAtWorldKm(xKm, zKm);
     const thicknessMm = depositKgM2;
     const thicknessText =
       thicknessMm >= 1000
@@ -1573,7 +1593,9 @@ function main(): void {
       contours.update(
         getActiveDepositGrid(),
         (x, z) => terrain.sampleSurfaceY(x, z),
-        terrain.getVentWorldXZ()
+        terrain.getVentWorldXZ(),
+        undefined,
+        getActiveNearDepositGrid()
       );
     }
   });
@@ -1710,13 +1732,16 @@ function main(): void {
     contourAccum += dtSec;
     if (!importedDeposit && simulation.depositDirty) {
       const activeGrid = getActiveDepositGrid();
-      terrain.updateIsopachTexture(activeGrid);
+      const activeNearGrid = getActiveNearDepositGrid();
+      terrain.updateIsopachTexture(activeGrid, activeNearGrid);
       simulation.depositDirty = false;
       if (display.showContours && contourAccum >= 0.3) {
         contours.update(
           activeGrid,
           (x, z) => terrain.sampleSurfaceY(x, z),
-          terrain.getVentWorldXZ()
+          terrain.getVentWorldXZ(),
+          undefined,
+          activeNearGrid
         );
         contourAccum = 0;
       }

@@ -1,5 +1,11 @@
 import * as THREE from 'three';
-import { DEPOSIT_GRID_RES, WORLD_HEIGHT_KM, WORLD_WIDTH_KM } from './types';
+import {
+  DEPOSIT_GRID_RES,
+  NEAR_DEPOSIT_GRID_RES,
+  NEAR_DEPOSIT_SPAN_KM,
+  WORLD_HEIGHT_KM,
+  WORLD_WIDTH_KM,
+} from './types';
 
 export interface ContourLevelSpec {
   /** Threshold in kg/m^2 */
@@ -19,6 +25,9 @@ export const CONTOUR_LEVELS: ContourLevelSpec[] = [
 
 const HALF_WORLD_X = WORLD_WIDTH_KM * 0.5;
 const HALF_WORLD_Z = WORLD_HEIGHT_KM * 0.5;
+const NEAR_HALF_SPAN_KM = NEAR_DEPOSIT_SPAN_KM * 0.5; // 60.0 km
+const NEAR_BLEND_INNER_KM = NEAR_HALF_SPAN_KM - 6.0; // 54.0 km (smooth blend across [54, 60] km)
+const NEAR_CONTOUR_CUTOFF_KM = NEAR_HALF_SPAN_KM - 3.0; // 57.0 km seam midpoint for regional vs near contours
 
 /**
  * Bilinearly samples a full-GEBCO DEPOSIT_GRID_RES x DEPOSIT_GRID_RES deposit grid (kg/m^2)
@@ -45,6 +54,72 @@ export function sampleDepositGrid(grid: Float32Array, xKm: number, zKm: number):
   const top = v00 + (v10 - v00) * tx;
   const bottom = v01 + (v11 - v01) * tx;
   return top + (bottom - top) * tz;
+}
+
+/**
+ * Bilinearly samples a NEAR_DEPOSIT_GRID_RES x NEAR_DEPOSIT_GRID_RES high-resolution near-vent
+ * deposit grid (468.75 m cells, ±60 km centered on [ventXKm, ventZKm]) at world (xKm, zKm).
+ */
+export function sampleNearDepositGrid(
+  nearGrid: Float32Array,
+  ventXKm: number,
+  ventZKm: number,
+  xKm: number,
+  zKm: number
+): number {
+  const maxIdx = NEAR_DEPOSIT_GRID_RES - 1;
+  const fx = ((xKm - ventXKm + NEAR_HALF_SPAN_KM) / NEAR_DEPOSIT_SPAN_KM) * maxIdx;
+  const fz = ((zKm - ventZKm + NEAR_HALF_SPAN_KM) / NEAR_DEPOSIT_SPAN_KM) * maxIdx;
+  if (fx < 0 || fx > maxIdx || fz < 0 || fz > maxIdx) return 0;
+
+  const x0 = Math.floor(fx);
+  const z0 = Math.floor(fz);
+  const x1 = Math.min(maxIdx, x0 + 1);
+  const z1 = Math.min(maxIdx, z0 + 1);
+  const tx = fx - x0;
+  const tz = fz - z0;
+
+  const row0 = z0 * NEAR_DEPOSIT_GRID_RES;
+  const row1 = z1 * NEAR_DEPOSIT_GRID_RES;
+  const v00 = nearGrid[row0 + x0];
+  const v10 = nearGrid[row0 + x1];
+  const v01 = nearGrid[row1 + x0];
+  const v11 = nearGrid[row1 + x1];
+
+  const top = v00 + (v10 - v00) * tx;
+  const bottom = v01 + (v11 - v01) * tx;
+  return top + (bottom - top) * tz;
+}
+
+/**
+ * Unified nested bilinear sampler:
+ *  - Inside ±54 km of [ventXKm, ventZKm]: returns 468.75 m near-vent bilinear sample.
+ *  - Across [54 km, 60 km]: C1-smooth Hermite blend from near grid into regional 385x385 grid.
+ *  - Outside ±60 km (or when nearGrid is absent): returns full-GEBCO regional bilinear sample.
+ */
+export function sampleNestedDepositGrid(
+  regionalGrid: Float32Array,
+  nearGrid: Float32Array | null | undefined,
+  ventXKm: number,
+  ventZKm: number,
+  xKm: number,
+  zKm: number
+): number {
+  if (!nearGrid) {
+    return sampleDepositGrid(regionalGrid, xKm, zKm);
+  }
+  const dInf = Math.max(Math.abs(xKm - ventXKm), Math.abs(zKm - ventZKm));
+  if (dInf <= NEAR_BLEND_INNER_KM) {
+    return sampleNearDepositGrid(nearGrid, ventXKm, ventZKm, xKm, zKm);
+  }
+  if (dInf >= NEAR_HALF_SPAN_KM) {
+    return sampleDepositGrid(regionalGrid, xKm, zKm);
+  }
+  const nearVal = sampleNearDepositGrid(nearGrid, ventXKm, ventZKm, xKm, zKm);
+  const regVal = sampleDepositGrid(regionalGrid, xKm, zKm);
+  const t = (dInf - NEAR_BLEND_INNER_KM) / (NEAR_HALF_SPAN_KM - NEAR_BLEND_INNER_KM);
+  const s = t * t * (3.0 - 2.0 * t);
+  return nearVal * (1.0 - s) + regVal * s;
 }
 
 /**
@@ -144,7 +219,8 @@ export class IsopachContourOverlay {
     depositGrid: Float32Array,
     sampleSurfaceY: (xKm: number, zKm: number) => number,
     ventXZ: [number, number] = [0, 0],
-    levels: ContourLevelSpec[] = CONTOUR_LEVELS
+    levels: ContourLevelSpec[] = CONTOUR_LEVELS,
+    nearDepositGrid?: Float32Array | null
   ): void {
     this.clear();
     if (!this.group.visible) return;
@@ -154,8 +230,18 @@ export class IsopachContourOverlay {
     const cellZKm = WORLD_HEIGHT_KM / (n - 1);
     const [ventX, ventZ] = ventXZ;
 
-    const interpEdge = (
+    const nNear = NEAR_DEPOSIT_GRID_RES;
+    const nearCellKm = NEAR_DEPOSIT_SPAN_KM / (nNear - 1);
+    const nearOriginX = ventX - NEAR_HALF_SPAN_KM;
+    const nearOriginZ = ventZ - NEAR_HALF_SPAN_KM;
+    const hasNear = Boolean(nearDepositGrid);
+
+    const interpGridEdge = (
       edge: number,
+      originX: number,
+      originZ: number,
+      cX: number,
+      cZ: number,
       gx: number,
       gz: number,
       v00: number,
@@ -164,8 +250,8 @@ export class IsopachContourOverlay {
       v01: number,
       threshold: number
     ): [number, number] => {
-      const x0 = -HALF_WORLD_X + gx * cellXKm;
-      const z0 = -HALF_WORLD_Z + gz * cellZKm;
+      const x0 = originX + gx * cX;
+      const z0 = originZ + gz * cZ;
       const frac = (a: number, b: number) => {
         const denom = b - a;
         if (Math.abs(denom) < 1e-6) return 0.5;
@@ -173,14 +259,14 @@ export class IsopachContourOverlay {
       };
 
       switch (edge) {
-        case 0: // Top: (x0, z0) -> (x0+cellX, z0)
-          return [x0 + frac(v00, v10) * cellXKm, z0];
-        case 1: // Right: (x0+cellX, z0) -> (x0+cellX, z0+cellZ)
-          return [x0 + cellXKm, z0 + frac(v10, v11) * cellZKm];
-        case 2: // Bottom: (x0, z0+cellZ) -> (x0+cellX, z0+cellZ)
-          return [x0 + frac(v01, v11) * cellXKm, z0 + cellZKm];
-        default: // Left: (x0, z0) -> (x0, z0+cellZ)
-          return [x0, z0 + frac(v00, v01) * cellZKm];
+        case 0: // Top: (x0, z0) -> (x0+cX, z0)
+          return [x0 + frac(v00, v10) * cX, z0];
+        case 1: // Right: (x0+cX, z0) -> (x0+cX, z0+cZ)
+          return [x0 + cX, z0 + frac(v10, v11) * cZ];
+        case 2: // Bottom: (x0, z0+cZ) -> (x0+cX, z0+cZ)
+          return [x0 + frac(v01, v11) * cX, z0 + cZ];
+        default: // Left: (x0, z0) -> (x0, z0+cZ)
+          return [x0, z0 + frac(v00, v01) * cZ];
       }
     };
 
@@ -193,10 +279,18 @@ export class IsopachContourOverlay {
       let bestLabelZ = ventZ;
       let bestDistSq = -1;
 
+      // 1. Regional 385x385 Marching Squares (outside the near-vent nest when nearDepositGrid is provided)
       for (let gz = 0; gz < n - 1; gz++) {
         const row0 = gz * n;
         const row1 = (gz + 1) * n;
+        const czKm = -HALF_WORLD_Z + (gz + 0.5) * cellZKm;
+        const inNearZ = hasNear && Math.abs(czKm - ventZ) < NEAR_CONTOUR_CUTOFF_KM;
         for (let gx = 0; gx < n - 1; gx++) {
+          if (inNearZ) {
+            const cxKm = -HALF_WORLD_X + (gx + 0.5) * cellXKm;
+            if (Math.abs(cxKm - ventX) < NEAR_CONTOUR_CUTOFF_KM) continue;
+          }
+
           const v00 = depositGrid[row0 + gx];
           const v10 = depositGrid[row0 + gx + 1];
           const v11 = depositGrid[row1 + gx + 1];
@@ -213,8 +307,34 @@ export class IsopachContourOverlay {
           if (!pairs) continue;
 
           for (const [eA, eB] of pairs) {
-            const [ax, az] = interpEdge(eA, gx, gz, v00, v10, v11, v01, thr);
-            const [bx, bz] = interpEdge(eB, gx, gz, v00, v10, v11, v01, thr);
+            const [ax, az] = interpGridEdge(
+              eA,
+              -HALF_WORLD_X,
+              -HALF_WORLD_Z,
+              cellXKm,
+              cellZKm,
+              gx,
+              gz,
+              v00,
+              v10,
+              v11,
+              v01,
+              thr
+            );
+            const [bx, bz] = interpGridEdge(
+              eB,
+              -HALF_WORLD_X,
+              -HALF_WORLD_Z,
+              cellXKm,
+              cellZKm,
+              gx,
+              gz,
+              v00,
+              v10,
+              v11,
+              v01,
+              thr
+            );
 
             const ay = sampleSurfaceY(ax, az) + 0.19;
             const by = sampleSurfaceY(bx, bz) + 0.19;
@@ -227,6 +347,79 @@ export class IsopachContourOverlay {
               bestDistSq = dSq;
               bestLabelX = ax;
               bestLabelZ = az;
+            }
+          }
+        }
+      }
+
+      // 2. High-resolution 257x257 near-vent Marching Squares (468.75 m spacing inside ±57 km)
+      if (nearDepositGrid) {
+        for (let gz = 0; gz < nNear - 1; gz++) {
+          const czKm = nearOriginZ + (gz + 0.5) * nearCellKm;
+          if (Math.abs(czKm - ventZ) >= NEAR_CONTOUR_CUTOFF_KM) continue;
+          const row0 = gz * nNear;
+          const row1 = (gz + 1) * nNear;
+          for (let gx = 0; gx < nNear - 1; gx++) {
+            const cxKm = nearOriginX + (gx + 0.5) * nearCellKm;
+            if (Math.abs(cxKm - ventX) >= NEAR_CONTOUR_CUTOFF_KM) continue;
+
+            const v00 = nearDepositGrid[row0 + gx];
+            const v10 = nearDepositGrid[row0 + gx + 1];
+            const v11 = nearDepositGrid[row1 + gx + 1];
+            const v01 = nearDepositGrid[row1 + gx];
+
+            const mask =
+              (v00 >= thr ? 8 : 0) |
+              (v10 >= thr ? 4 : 0) |
+              (v11 >= thr ? 2 : 0) |
+              (v01 >= thr ? 1 : 0);
+
+            if (mask === 0 || mask === 15) continue;
+            const pairs = MS_EDGE_TABLE[mask];
+            if (!pairs) continue;
+
+            for (const [eA, eB] of pairs) {
+              const [ax, az] = interpGridEdge(
+                eA,
+                nearOriginX,
+                nearOriginZ,
+                nearCellKm,
+                nearCellKm,
+                gx,
+                gz,
+                v00,
+                v10,
+                v11,
+                v01,
+                thr
+              );
+              const [bx, bz] = interpGridEdge(
+                eB,
+                nearOriginX,
+                nearOriginZ,
+                nearCellKm,
+                nearCellKm,
+                gx,
+                gz,
+                v00,
+                v10,
+                v11,
+                v01,
+                thr
+              );
+
+              const ay = sampleSurfaceY(ax, az) + 0.19;
+              const by = sampleSurfaceY(bx, bz) + 0.19;
+              positions.push(ax, ay, az, bx, by, bz);
+
+              const dx = ax - ventX;
+              const dz = az - ventZ;
+              const dSq = dx * dx + dz * dz;
+              if (dSq > bestDistSq) {
+                bestDistSq = dSq;
+                bestLabelX = ax;
+                bestLabelZ = az;
+              }
             }
           }
         }

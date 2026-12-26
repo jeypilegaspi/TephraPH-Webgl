@@ -1,0 +1,19 @@
+site_id,location_name,distance_km_from_vent,lat,lon,thickness_cm,reported_range_cm,deposit_type,source
+TVI_N_SHORE,Taal Volcano Island North Shore (banca burial),2.0,14.0200,120.9950,45.0,40.0-50.0,Airfall (45 cm isopach),Balangue-Tarriela et al. 2022 Fig. 3g & Table 3
+TVI_SE_COAST,Taal Volcano Island SE Coast (Station 2),2.2,13.9935,121.0119,90.0,90.0 (max 1200 upper slope),Base Surge PDC + Airfall,Lagmay et al. 2021 (avg 0.9 m at coast; 4.7 m upper slope)
+AGONCILLO,Agoncillo Batangas,8.5,13.9347,120.9278,11.0,10.0-11.0,Wet Airfall + Accretionary Lapilli,Balangue-Tarriela et al. 2022 Fig. 3f
+LAUREL,Laurel Batangas,8.2,14.0480,120.9330,10.0,4.0-10.0+,Wet Airfall + Accretionary Lapilli,Balangue-Tarriela et al. 2022 Text & Table 3
+SAN_NICOLAS,San Nicolas Batangas,9.2,13.9240,120.9510,5.0,4.0-10.0,Wet Airfall + Accretionary Lapilli,Balangue-Tarriela et al. 2022 Text
+TALISAY,Talisay Batangas,9.5,14.0933,121.0189,4.0,4.0,Wet Layered Airfall (4 layers),Balangue-Tarriela et al. 2022 Fig. 3e
+LEMERY,Lemery Batangas,15.5,13.8828,120.9144,4.0,4.0-10.0,Wet Airfall (Jan 12-13 SW drift),Balangue-Tarriela et al. 2022 Text
+TAGAYTAY,Tagaytay City Cavite,12.5,14.1003,120.9383,2.5,1.0-4.0,Wet Layered Airfall,Balangue-Tarriela et al. 2022 Text
+TANAUAN,Tanauan City Batangas,19.0,14.0861,121.1497,2.0,1.0-4.0,Wet Airfall,Balangue-Tarriela et al. 2022 Text
+CALAMBA,Calamba Laguna,29.5,14.2117,121.1653,1.0,1.0-3.0,Wet Fine Ashfall,Balangue-Tarriela et al. 2022 Text
+DASMARINAS,Dasmarinas Cavite (PSN seismic station),36.5,14.3294,120.9367,1.0,0.5-1.5,Wet Fine Ashfall,Balangue-Tarriela et al. 2022 Fig. 1 & 4
+STA_ROSA,Santa Rosa Laguna,36.8,14.3122,121.1114,0.8,0.5-1.5,Fine Ashfall,Balangue-Tarriela et al. 2022 Fig. 4
+SILANG_WGH,Westgrove Heights Silang Cavite,25.5,14.2306,120.9756,0.5,0.5-1.0,Wet Clumped Ashfall,Balangue-Tarriela et al. 2022 Fig. 3d & 12a
+MUNTINLUPA,Muntinlupa Metro Manila (grain-size mode 125-500 um),45.5,14.4081,121.0415,0.3,0.1-0.5,Distal Fine Ashfall,Balangue-Tarriela et al. 2022 Fig. 4 & 8
+LIPA,Lipa City Batangas,19.5,13.9411,121.1631,0.25,0.25,Airfall,Balangue-Tarriela et al. 2022 Fig. 3c
+TAYTAY,Taytay Rizal (grain-size mode 125-500 um),63.5,14.5586,121.1361,0.2,0.1-0.3,Distal Fine Ashfall,Balangue-Tarriela et al. 2022 Fig. 4 & 8
+QUEZON_CITY,Quezon City Metro Manila,72.0,14.6507,121.0494,0.1,<0.1-0.1,Distal Fine Ashfall (irregular aggregates),Balangue-Tarriela et al. 2022 Fig. 3a-b
+QUEZON_CITY_N,Northern Metro Manila / Rizal boundary,78.0,14.7000,121.0800,0.05,<0.1,Distal Trace Ashfall (0.05 cm isopach),Balangue-Tarriela et al. 2022 Table 3

@@ -8,6 +8,8 @@ import { PlumeSolution, samplePlumeNodeAtAltitude } from './plumeSolver';
 import { VolcanicTerrain } from './terrain';
 import {
   DEPOSIT_GRID_RES,
+  NEAR_DEPOSIT_GRID_RES,
+  NEAR_DEPOSIT_SPAN_KM,
   SimulationParams,
   WORLD_HEIGHT_KM,
   WORLD_WIDTH_KM,
@@ -23,10 +25,17 @@ const CELL_SIZE_X_M = (WORLD_WIDTH_KM * 1000.0) / (DEPOSIT_GRID_RES - 1);
 const CELL_SIZE_Z_M = (WORLD_HEIGHT_KM * 1000.0) / (DEPOSIT_GRID_RES - 1);
 const CELL_AREA_M2 = CELL_SIZE_X_M * CELL_SIZE_Z_M;
 
+// Nested high-resolution near-vent grid (±60 km around active vent -> 468.75 m cells)
+const NEAR_HALF_SPAN_KM = NEAR_DEPOSIT_SPAN_KM * 0.5;
+const NEAR_CELL_SIZE_KM = NEAR_DEPOSIT_SPAN_KM / (NEAR_DEPOSIT_GRID_RES - 1);
+const NEAR_CELL_SIZE_M = NEAR_CELL_SIZE_KM * 1000.0;
+const NEAR_CELL_AREA_M2 = NEAR_CELL_SIZE_M * NEAR_CELL_SIZE_M;
+
 // Coarse spatial tiling over DEM elevations so terrain-crossing ADS deposition
 // skips tiles whose elevation range does not intersect [yNew, yOld)
 const TILE_SIZE = 16;
 const TILES_PER_SIDE = Math.ceil(DEPOSIT_GRID_RES / TILE_SIZE);
+const NEAR_TILES_PER_SIDE = Math.ceil(NEAR_DEPOSIT_GRID_RES / TILE_SIZE);
 
 // 12 stretched vertical release layers (zeta = (z - z_vent) / H_col), with 5 layers in the
 // lowest 35% of the column to resolve near-vent gas-thrust & lower-column sedimentation
@@ -175,10 +184,14 @@ export class AdsDepositionSolver {
   private readonly terrain: VolcanicTerrain;
   private readonly tmpWind = new THREE.Vector3();
 
-  // Cached DEM ground elevation (km ASL) on the 500 m deposit grid + coarse tile min/max bounds
+  // Cached DEM ground elevation (km ASL) on the full-GEBCO regional grid + coarse tile min/max bounds
   private readonly demElevKmASL = new Float32Array(DEPOSIT_GRID_RES * DEPOSIT_GRID_RES);
   private readonly tileMinKm = new Float32Array(TILES_PER_SIDE * TILES_PER_SIDE);
   private readonly tileMaxKm = new Float32Array(TILES_PER_SIDE * TILES_PER_SIDE);
+  // Cached DEM ground elevation (km ASL) on the 257x257 near-vent grid (468.75 m cells) + 16x16 tiles
+  private readonly nearDemElevKmASL = new Float32Array(NEAR_DEPOSIT_GRID_RES * NEAR_DEPOSIT_GRID_RES);
+  private readonly nearTileMinKm = new Float32Array(NEAR_TILES_PER_SIDE * NEAR_TILES_PER_SIDE);
+  private readonly nearTileMaxKm = new Float32Array(NEAR_TILES_PER_SIDE * NEAR_TILES_PER_SIDE);
   private maxDemKmASL = 3.0;
   private minDemKmASL = 0.0;
   private ventElevKmASL = 2.0;
@@ -226,6 +239,8 @@ export class AdsDepositionSolver {
   // Pre-allocated scratch buffers for zero-GC execution
   private readonly pxBuf = new Float32Array(DEPOSIT_GRID_RES);
   private readonly pzBuf = new Float32Array(DEPOSIT_GRID_RES);
+  private readonly nearPxBuf = new Float32Array(NEAR_DEPOSIT_GRID_RES);
+  private readonly nearPzBuf = new Float32Array(NEAR_DEPOSIT_GRID_RES);
   private readonly layerReleaseBuf = new Float32Array(NUM_Z_LAYERS);
   private readonly suzukiWeightsBuf = new Float32Array(NUM_Z_LAYERS);
   private readonly classWeightsBuf = new Float32Array(CLAST_CATALOG.length);
@@ -284,8 +299,35 @@ export class AdsDepositionSolver {
       }
     }
 
-    this.minDemKmASL = globalMin;
-    this.maxDemKmASL = globalMax;
+    // Rebuild nested 257x257 near-vent DEM cache & 16x16 min/max tiles around [ventXKm, ventZKm]
+    this.nearTileMinKm.fill(1e9);
+    this.nearTileMaxKm.fill(-1e9);
+    let nearMin = 1e9;
+    let nearMax = -1e9;
+    const nearOriginXKm = this.ventXKm - NEAR_HALF_SPAN_KM;
+    const nearOriginZKm = this.ventZKm - NEAR_HALF_SPAN_KM;
+
+    for (let gz = 0; gz < NEAR_DEPOSIT_GRID_RES; gz++) {
+      const z = nearOriginZKm + gz * NEAR_CELL_SIZE_KM;
+      const tz = Math.floor(gz / TILE_SIZE);
+      const rowOff = gz * NEAR_DEPOSIT_GRID_RES;
+      for (let gx = 0; gx < NEAR_DEPOSIT_GRID_RES; gx++) {
+        const x = nearOriginXKm + gx * NEAR_CELL_SIZE_KM;
+        const hKm = this.terrain.sampleGroundKmASL(x, z);
+        this.nearDemElevKmASL[rowOff + gx] = hKm;
+
+        if (hKm < nearMin) nearMin = hKm;
+        if (hKm > nearMax) nearMax = hKm;
+
+        const tx = Math.floor(gx / TILE_SIZE);
+        const tIdx = tz * NEAR_TILES_PER_SIDE + tx;
+        if (hKm < this.nearTileMinKm[tIdx]) this.nearTileMinKm[tIdx] = hKm;
+        if (hKm > this.nearTileMaxKm[tIdx]) this.nearTileMaxKm[tIdx] = hKm;
+      }
+    }
+
+    this.minDemKmASL = Math.min(globalMin, nearMin);
+    this.maxDemKmASL = Math.max(globalMax, nearMax);
   }
 
   public reset(): void {
@@ -398,7 +440,11 @@ export class AdsDepositionSolver {
     tephraFallGrid: Float32Array,
     depositGrid: Float32Array,
     dryDepositGrid?: Float32Array,
-    wetDepositGrid?: Float32Array
+    wetDepositGrid?: Float32Array,
+    nearTephraFallGrid?: Float32Array,
+    nearDepositGrid?: Float32Array,
+    nearDryDepositGrid?: Float32Array,
+    nearWetDepositGrid?: Float32Array
   ): boolean {
     const dtSec = dtMin * 60.0;
     const wetRatePerSecBase =
@@ -500,7 +546,11 @@ export class AdsDepositionSolver {
             tephraFallGrid,
             depositGrid,
             dryDepositGrid,
-            wetDepositGrid
+            wetDepositGrid,
+            nearTephraFallGrid,
+            nearDepositGrid,
+            nearDryDepositGrid,
+            nearWetDepositGrid
           );
           if (res.dirty) dirty = true;
           if (!res.retired) activeCount++;
@@ -531,7 +581,11 @@ export class AdsDepositionSolver {
           tephraFallGrid,
           depositGrid,
           dryDepositGrid,
-          wetDepositGrid
+          wetDepositGrid,
+          nearTephraFallGrid,
+          nearDepositGrid,
+          nearDryDepositGrid,
+          nearWetDepositGrid
         );
         if (res.dirty) dirty = true;
         if (!res.retired) activeCount++;
@@ -570,9 +624,31 @@ export class AdsDepositionSolver {
 
   /**
    * O(1) bilinear lookup of cached local ground/sea elevation (km ASL) at world (xKm, zKm).
-   * Returns 0.0 over ocean/sea and true DEM height over land.
+   * Uses the 468.75 m near-vent DEM cache inside ±60 km of the active volcano, and the full-GEBCO
+   * regional cache outside. Returns 0.0 over ocean/sea and true DEM height over land.
    */
   private sampleDemElevKmAt(xKm: number, zKm: number): number {
+    const dx = xKm - this.ventXKm;
+    const dz = zKm - this.ventZKm;
+    if (Math.abs(dx) <= NEAR_HALF_SPAN_KM && Math.abs(dz) <= NEAR_HALF_SPAN_KM) {
+      const maxNear = NEAR_DEPOSIT_GRID_RES - 1;
+      const fx = ((dx + NEAR_HALF_SPAN_KM) / NEAR_DEPOSIT_SPAN_KM) * maxNear;
+      const fz = ((dz + NEAR_HALF_SPAN_KM) / NEAR_DEPOSIT_SPAN_KM) * maxNear;
+      const cx = fx <= 0 ? 0 : fx >= maxNear ? maxNear : fx;
+      const cz = fz <= 0 ? 0 : fz >= maxNear ? maxNear : fz;
+      const i0 = cx | 0;
+      const j0 = cz | 0;
+      const i1 = i0 < maxNear ? i0 + 1 : maxNear;
+      const j1 = j0 < maxNear ? j0 + 1 : maxNear;
+      const tx = cx - i0;
+      const tz = cz - j0;
+      const r0 = j0 * NEAR_DEPOSIT_GRID_RES;
+      const r1 = j1 * NEAR_DEPOSIT_GRID_RES;
+      const h0 = this.nearDemElevKmASL[r0 + i0] * (1.0 - tx) + this.nearDemElevKmASL[r0 + i1] * tx;
+      const h1 = this.nearDemElevKmASL[r1 + i0] * (1.0 - tx) + this.nearDemElevKmASL[r1 + i1] * tx;
+      return h0 * (1.0 - tz) + h1 * tz;
+    }
+
     const maxIdx = DEPOSIT_GRID_RES - 1;
     const fx = ((xKm + HALF_WORLD_X_KM) / WORLD_WIDTH_KM) * maxIdx;
     const fz = ((zKm + HALF_WORLD_Z_KM) / WORLD_HEIGHT_KM) * maxIdx;
@@ -668,7 +744,11 @@ export class AdsDepositionSolver {
     tephraFallGrid: Float32Array,
     depositGrid: Float32Array,
     dryDepositGrid?: Float32Array,
-    wetDepositGrid?: Float32Array
+    wetDepositGrid?: Float32Array,
+    nearTephraFallGrid?: Float32Array,
+    nearDepositGrid?: Float32Array,
+    nearDryDepositGrid?: Float32Array,
+    nearWetDepositGrid?: Float32Array
   ): { retired: boolean; dirty: boolean } {
     const wrfModel = getWrfWindModel();
     const vTermBase = this.getPacketVTermMs(idx, altStart);
@@ -778,7 +858,11 @@ export class AdsDepositionSolver {
               tephraFallGrid,
               depositGrid,
               dryDepositGrid,
-              wetDepositGrid
+              wetDepositGrid,
+              nearTephraFallGrid,
+              nearDepositGrid,
+              nearDryDepositGrid,
+              nearWetDepositGrid
             );
             if (didWet) dirty = true;
             this.wetPendingMassKg[idx] = 0;
@@ -805,7 +889,11 @@ export class AdsDepositionSolver {
             tephraFallGrid,
             depositGrid,
             dryDepositGrid,
-            wetDepositGrid
+            wetDepositGrid,
+            nearTephraFallGrid,
+            nearDepositGrid,
+            nearDryDepositGrid,
+            nearWetDepositGrid
           );
           if (didWet) dirty = true;
           this.wetPendingMassKg[idx] = 0;
@@ -830,7 +918,11 @@ export class AdsDepositionSolver {
             tephraFallGrid,
             depositGrid,
             dryDepositGrid,
-            wetDepositGrid
+            wetDepositGrid,
+            nearTephraFallGrid,
+            nearDepositGrid,
+            nearDryDepositGrid,
+            nearWetDepositGrid
           );
           if (didWet) dirty = true;
           this.wetPendingMassKg[idx] = 0;
@@ -867,7 +959,11 @@ export class AdsDepositionSolver {
               tephraFallGrid,
               depositGrid,
               dryDepositGrid,
-              wetDepositGrid
+              wetDepositGrid,
+              nearTephraFallGrid,
+              nearDepositGrid,
+              nearDryDepositGrid,
+              nearWetDepositGrid
             );
             if (didDeposit) dirty = true;
             this.prevCheckedAltKm[idx] = lowerBoundKm;
@@ -887,7 +983,11 @@ export class AdsDepositionSolver {
                 tephraFallGrid,
                 depositGrid,
                 dryDepositGrid,
-                wetDepositGrid
+                wetDepositGrid,
+                nearTephraFallGrid,
+                nearDepositGrid,
+                nearDryDepositGrid,
+                nearWetDepositGrid
               );
               if (didWet) dirty = true;
               this.wetPendingMassKg[idx] = 0;
@@ -916,7 +1016,9 @@ export class AdsDepositionSolver {
   /**
    * Evaluates the exact separable 2D Gaussian integral via erf() over every grid cell
    * within 3.2*sigma whose cached DEM elevation lies in [lowerBoundKm, upperBoundKm).
-   * Coarse 16x16 DEM elevation tiles skip non-intersecting regions in O(1).
+   * Runs both on the full-GEBCO regional grid (canonical mass conservation accounting)
+   * and, when provided and overlapping ±60 km around the vent, on the nested 257x257
+   * high-resolution near-vent grid (468.75 m cells) without double-counting total mass.
    */
   private depositSliceOntoDem(
     cxM: number,
@@ -929,8 +1031,17 @@ export class AdsDepositionSolver {
     tephraFallGrid: Float32Array,
     depositGrid: Float32Array,
     dryDepositGrid?: Float32Array,
-    wetDepositGrid?: Float32Array
+    wetDepositGrid?: Float32Array,
+    nearTephraFallGrid?: Float32Array,
+    nearDepositGrid?: Float32Array,
+    nearDryDepositGrid?: Float32Array,
+    nearWetDepositGrid?: Float32Array
   ): boolean {
+    const invSigma = 1.0 / sigmaM;
+    let updatedAny = false;
+    let addedMassKg = 0;
+
+    // 1. Canonical full-GEBCO regional 385x385 pass (drives global mass conservation accounting)
     const reachXM = Math.max(CELL_SIZE_X_M * 1.5, 3.2 * sigmaM);
     const reachZM = Math.max(CELL_SIZE_Z_M * 1.5, 3.2 * sigmaM);
 
@@ -939,100 +1050,96 @@ export class AdsDepositionSolver {
     const minZ = Math.max(0, Math.floor((czM - reachZM + HALF_WORLD_Z_M) / CELL_SIZE_Z_M));
     const maxZ = Math.min(DEPOSIT_GRID_RES - 1, Math.ceil((czM + reachZM + HALF_WORLD_Z_M) / CELL_SIZE_Z_M));
 
-    if (minX > maxX || minZ > maxZ) return false;
+    if (minX <= maxX && minZ <= maxZ) {
+      const minTileZ = Math.floor(minZ / TILE_SIZE);
+      const maxTileZ = Math.floor(maxZ / TILE_SIZE);
+      const minTileX = Math.floor(minX / TILE_SIZE);
+      const maxTileX = Math.floor(maxX / TILE_SIZE);
 
-    // Quick coarse-tile overlap check before computing erf() arrays
-    const minTileZ = Math.floor(minZ / TILE_SIZE);
-    const maxTileZ = Math.floor(maxZ / TILE_SIZE);
-    const minTileX = Math.floor(minX / TILE_SIZE);
-    const maxTileX = Math.floor(maxX / TILE_SIZE);
-
-    let anyTileOverlaps = false;
-    for (let tz = minTileZ; tz <= maxTileZ && !anyTileOverlaps; tz++) {
-      const tileRow = tz * TILES_PER_SIDE;
-      for (let tx = minTileX; tx <= maxTileX; tx++) {
-        const tIdx = tileRow + tx;
-        if (this.tileMaxKm[tIdx] >= lowerBoundKm && this.tileMinKm[tIdx] < upperBoundKm) {
-          anyTileOverlaps = true;
-          break;
+      let anyTileOverlaps = false;
+      for (let tz = minTileZ; tz <= maxTileZ && !anyTileOverlaps; tz++) {
+        const tileRow = tz * TILES_PER_SIDE;
+        for (let tx = minTileX; tx <= maxTileX; tx++) {
+          const tIdx = tileRow + tx;
+          if (this.tileMaxKm[tIdx] >= lowerBoundKm && this.tileMinKm[tIdx] < upperBoundKm) {
+            anyTileOverlaps = true;
+            break;
+          }
         }
       }
-    }
-    if (!anyTileOverlaps) return false;
 
-    const invSigma = 1.0 / sigmaM;
-
-    // Precompute exact 1D cell-integrated Gaussian probabilities along rectangular X and Z axes:
-    // P_x(gx) = 0.5 * [erf((x_right - cx)/sigma) - erf((x_left - cx)/sigma)]
-    let prevErf = erfApprox((-HALF_WORLD_X_M + (minX - 0.5) * CELL_SIZE_X_M - cxM) * invSigma);
-    for (let gx = minX; gx <= maxX; gx++) {
-      const nextErf = erfApprox((-HALF_WORLD_X_M + (gx + 0.5) * CELL_SIZE_X_M - cxM) * invSigma);
-      this.pxBuf[gx] = 0.5 * (nextErf - prevErf);
-      prevErf = nextErf;
-    }
-
-    prevErf = erfApprox((-HALF_WORLD_Z_M + (minZ - 0.5) * CELL_SIZE_Z_M - czM) * invSigma);
-    for (let gz = minZ; gz <= maxZ; gz++) {
-      const nextErf = erfApprox((-HALF_WORLD_Z_M + (gz + 0.5) * CELL_SIZE_Z_M - czM) * invSigma);
-      this.pzBuf[gz] = 0.5 * (nextErf - prevErf);
-      prevErf = nextErf;
-    }
-
-    const loadScale = massKg / CELL_AREA_M2;
-    let updatedAny = false;
-    let addedMassKg = 0;
-
-    for (let tz = minTileZ; tz <= maxTileZ; tz++) {
-      const tileRow = tz * TILES_PER_SIDE;
-      const gzStart = Math.max(minZ, tz * TILE_SIZE);
-      const gzEnd = Math.min(maxZ, (tz + 1) * TILE_SIZE - 1);
-
-      for (let tx = minTileX; tx <= maxTileX; tx++) {
-        const tIdx = tileRow + tx;
-        if (this.tileMaxKm[tIdx] < lowerBoundKm || this.tileMinKm[tIdx] >= upperBoundKm) {
-          continue;
+      if (anyTileOverlaps) {
+        // Precompute exact 1D cell-integrated Gaussian probabilities along rectangular X and Z axes:
+        // P_x(gx) = 0.5 * [erf((x_right - cx)/sigma) - erf((x_left - cx)/sigma)]
+        let prevErf = erfApprox((-HALF_WORLD_X_M + (minX - 0.5) * CELL_SIZE_X_M - cxM) * invSigma);
+        for (let gx = minX; gx <= maxX; gx++) {
+          const nextErf = erfApprox((-HALF_WORLD_X_M + (gx + 0.5) * CELL_SIZE_X_M - cxM) * invSigma);
+          this.pxBuf[gx] = 0.5 * (nextErf - prevErf);
+          prevErf = nextErf;
         }
 
-        const gxStart = Math.max(minX, tx * TILE_SIZE);
-        const gxEnd = Math.min(maxX, (tx + 1) * TILE_SIZE - 1);
+        prevErf = erfApprox((-HALF_WORLD_Z_M + (minZ - 0.5) * CELL_SIZE_Z_M - czM) * invSigma);
+        for (let gz = minZ; gz <= maxZ; gz++) {
+          const nextErf = erfApprox((-HALF_WORLD_Z_M + (gz + 0.5) * CELL_SIZE_Z_M - czM) * invSigma);
+          this.pzBuf[gz] = 0.5 * (nextErf - prevErf);
+          prevErf = nextErf;
+        }
 
-        for (let gz = gzStart; gz <= gzEnd; gz++) {
-          const pz = this.pzBuf[gz];
-          if (pz <= 1e-9) continue;
-          const rowOff = gz * DEPOSIT_GRID_RES;
-          const zFactor = loadScale * pz;
+        const loadScale = massKg / CELL_AREA_M2;
 
-          for (let gx = gxStart; gx <= gxEnd; gx++) {
-            const cellIdx = rowOff + gx;
-            const hKm = this.demElevKmASL[cellIdx];
-            if (hKm >= lowerBoundKm && hKm < upperBoundKm) {
-              const deltaLoad = zFactor * this.pxBuf[gx];
-              if (deltaLoad > 1e-10) {
-                const newAirfall = tephraFallGrid[cellIdx] + deltaLoad;
-                const newCombined = depositGrid[cellIdx] + deltaLoad;
-                tephraFallGrid[cellIdx] = newAirfall;
-                depositGrid[cellIdx] = newCombined;
-                if (isWet) {
-                  if (wetDepositGrid) {
-                    const nw = wetDepositGrid[cellIdx] + deltaLoad;
-                    wetDepositGrid[cellIdx] = nw;
-                    if (nw > this.wetMaxLoadKgM2) this.wetMaxLoadKgM2 = nw;
+        for (let tz = minTileZ; tz <= maxTileZ; tz++) {
+          const tileRow = tz * TILES_PER_SIDE;
+          const gzStart = Math.max(minZ, tz * TILE_SIZE);
+          const gzEnd = Math.min(maxZ, (tz + 1) * TILE_SIZE - 1);
+
+          for (let tx = minTileX; tx <= maxTileX; tx++) {
+            const tIdx = tileRow + tx;
+            if (this.tileMaxKm[tIdx] < lowerBoundKm || this.tileMinKm[tIdx] >= upperBoundKm) {
+              continue;
+            }
+
+            const gxStart = Math.max(minX, tx * TILE_SIZE);
+            const gxEnd = Math.min(maxX, (tx + 1) * TILE_SIZE - 1);
+
+            for (let gz = gzStart; gz <= gzEnd; gz++) {
+              const pz = this.pzBuf[gz];
+              if (pz <= 1e-9) continue;
+              const rowOff = gz * DEPOSIT_GRID_RES;
+              const zFactor = loadScale * pz;
+
+              for (let gx = gxStart; gx <= gxEnd; gx++) {
+                const cellIdx = rowOff + gx;
+                const hKm = this.demElevKmASL[cellIdx];
+                if (hKm >= lowerBoundKm && hKm < upperBoundKm) {
+                  const deltaLoad = zFactor * this.pxBuf[gx];
+                  if (deltaLoad > 1e-10) {
+                    const newAirfall = tephraFallGrid[cellIdx] + deltaLoad;
+                    const newCombined = depositGrid[cellIdx] + deltaLoad;
+                    tephraFallGrid[cellIdx] = newAirfall;
+                    depositGrid[cellIdx] = newCombined;
+                    if (isWet) {
+                      if (wetDepositGrid) {
+                        const nw = wetDepositGrid[cellIdx] + deltaLoad;
+                        wetDepositGrid[cellIdx] = nw;
+                        if (nw > this.wetMaxLoadKgM2) this.wetMaxLoadKgM2 = nw;
+                      }
+                    } else {
+                      if (dryDepositGrid) {
+                        const nd = dryDepositGrid[cellIdx] + deltaLoad;
+                        dryDepositGrid[cellIdx] = nd;
+                        if (nd > this.dryMaxLoadKgM2) this.dryMaxLoadKgM2 = nd;
+                      }
+                    }
+                    addedMassKg += deltaLoad * CELL_AREA_M2;
+                    if (newAirfall > this.maxAirfallLoadKgM2) {
+                      this.maxAirfallLoadKgM2 = newAirfall;
+                    }
+                    if (newCombined > this.maxCombinedLoadKgM2) {
+                      this.maxCombinedLoadKgM2 = newCombined;
+                    }
+                    updatedAny = true;
                   }
-                } else {
-                  if (dryDepositGrid) {
-                    const nd = dryDepositGrid[cellIdx] + deltaLoad;
-                    dryDepositGrid[cellIdx] = nd;
-                    if (nd > this.dryMaxLoadKgM2) this.dryMaxLoadKgM2 = nd;
-                  }
                 }
-                addedMassKg += deltaLoad * CELL_AREA_M2;
-                if (newAirfall > this.maxAirfallLoadKgM2) {
-                  this.maxAirfallLoadKgM2 = newAirfall;
-                }
-                if (newCombined > this.maxCombinedLoadKgM2) {
-                  this.maxCombinedLoadKgM2 = newCombined;
-                }
-                updatedAny = true;
               }
             }
           }
@@ -1040,11 +1147,127 @@ export class AdsDepositionSolver {
       }
     }
 
-    if (isWet) {
-      this.wetDepositedMassKg += addedMassKg;
-    } else {
-      this.dryDepositedMassKg += addedMassKg;
+    if (addedMassKg > 0) {
+      if (isWet) {
+        this.wetDepositedMassKg += addedMassKg;
+      } else {
+        this.dryDepositedMassKg += addedMassKg;
+      }
     }
+
+    // 2. Nested high-resolution 257x257 near-vent pass (±60 km around active vent, 468.75 m cells).
+    //    Uses exact separable erf() integration without double-counting global dry/wet mass totals.
+    if (nearTephraFallGrid && nearDepositGrid) {
+      const nearOriginXM = (this.ventXKm - NEAR_HALF_SPAN_KM) * 1000.0;
+      const nearOriginZM = (this.ventZKm - NEAR_HALF_SPAN_KM) * 1000.0;
+      const reachNearM = Math.max(NEAR_CELL_SIZE_M * 1.5, 3.2 * sigmaM);
+
+      const nMinX = Math.max(0, Math.floor((cxM - reachNearM - nearOriginXM) / NEAR_CELL_SIZE_M));
+      const nMaxX = Math.min(
+        NEAR_DEPOSIT_GRID_RES - 1,
+        Math.ceil((cxM + reachNearM - nearOriginXM) / NEAR_CELL_SIZE_M)
+      );
+      const nMinZ = Math.max(0, Math.floor((czM - reachNearM - nearOriginZM) / NEAR_CELL_SIZE_M));
+      const nMaxZ = Math.min(
+        NEAR_DEPOSIT_GRID_RES - 1,
+        Math.ceil((czM + reachNearM - nearOriginZM) / NEAR_CELL_SIZE_M)
+      );
+
+      if (nMinX <= nMaxX && nMinZ <= nMaxZ) {
+        const minTileZ = Math.floor(nMinZ / TILE_SIZE);
+        const maxTileZ = Math.floor(nMaxZ / TILE_SIZE);
+        const minTileX = Math.floor(nMinX / TILE_SIZE);
+        const maxTileX = Math.floor(nMaxX / TILE_SIZE);
+
+        let anyNearTileOverlaps = false;
+        for (let tz = minTileZ; tz <= maxTileZ && !anyNearTileOverlaps; tz++) {
+          const tileRow = tz * NEAR_TILES_PER_SIDE;
+          for (let tx = minTileX; tx <= maxTileX; tx++) {
+            const tIdx = tileRow + tx;
+            if (this.nearTileMaxKm[tIdx] >= lowerBoundKm && this.nearTileMinKm[tIdx] < upperBoundKm) {
+              anyNearTileOverlaps = true;
+              break;
+            }
+          }
+        }
+
+        if (anyNearTileOverlaps) {
+          let prevErf = erfApprox((nearOriginXM + (nMinX - 0.5) * NEAR_CELL_SIZE_M - cxM) * invSigma);
+          for (let gx = nMinX; gx <= nMaxX; gx++) {
+            const nextErf = erfApprox((nearOriginXM + (gx + 0.5) * NEAR_CELL_SIZE_M - cxM) * invSigma);
+            this.nearPxBuf[gx] = 0.5 * (nextErf - prevErf);
+            prevErf = nextErf;
+          }
+
+          prevErf = erfApprox((nearOriginZM + (nMinZ - 0.5) * NEAR_CELL_SIZE_M - czM) * invSigma);
+          for (let gz = nMinZ; gz <= nMaxZ; gz++) {
+            const nextErf = erfApprox((nearOriginZM + (gz + 0.5) * NEAR_CELL_SIZE_M - czM) * invSigma);
+            this.nearPzBuf[gz] = 0.5 * (nextErf - prevErf);
+            prevErf = nextErf;
+          }
+
+          const nearLoadScale = massKg / NEAR_CELL_AREA_M2;
+
+          for (let tz = minTileZ; tz <= maxTileZ; tz++) {
+            const tileRow = tz * NEAR_TILES_PER_SIDE;
+            const gzStart = Math.max(nMinZ, tz * TILE_SIZE);
+            const gzEnd = Math.min(nMaxZ, (tz + 1) * TILE_SIZE - 1);
+
+            for (let tx = minTileX; tx <= maxTileX; tx++) {
+              const tIdx = tileRow + tx;
+              if (this.nearTileMaxKm[tIdx] < lowerBoundKm || this.nearTileMinKm[tIdx] >= upperBoundKm) {
+                continue;
+              }
+
+              const gxStart = Math.max(nMinX, tx * TILE_SIZE);
+              const gxEnd = Math.min(nMaxX, (tx + 1) * TILE_SIZE - 1);
+
+              for (let gz = gzStart; gz <= gzEnd; gz++) {
+                const pz = this.nearPzBuf[gz];
+                if (pz <= 1e-9) continue;
+                const rowOff = gz * NEAR_DEPOSIT_GRID_RES;
+                const zFactor = nearLoadScale * pz;
+
+                for (let gx = gxStart; gx <= gxEnd; gx++) {
+                  const cellIdx = rowOff + gx;
+                  const hKm = this.nearDemElevKmASL[cellIdx];
+                  if (hKm >= lowerBoundKm && hKm < upperBoundKm) {
+                    const deltaLoad = zFactor * this.nearPxBuf[gx];
+                    if (deltaLoad > 1e-10) {
+                      const newAirfall = nearTephraFallGrid[cellIdx] + deltaLoad;
+                      const newCombined = nearDepositGrid[cellIdx] + deltaLoad;
+                      nearTephraFallGrid[cellIdx] = newAirfall;
+                      nearDepositGrid[cellIdx] = newCombined;
+                      if (isWet) {
+                        if (nearWetDepositGrid) {
+                          const nw = nearWetDepositGrid[cellIdx] + deltaLoad;
+                          nearWetDepositGrid[cellIdx] = nw;
+                          if (nw > this.wetMaxLoadKgM2) this.wetMaxLoadKgM2 = nw;
+                        }
+                      } else {
+                        if (nearDryDepositGrid) {
+                          const nd = nearDryDepositGrid[cellIdx] + deltaLoad;
+                          nearDryDepositGrid[cellIdx] = nd;
+                          if (nd > this.dryMaxLoadKgM2) this.dryMaxLoadKgM2 = nd;
+                        }
+                      }
+                      if (newAirfall > this.maxAirfallLoadKgM2) {
+                        this.maxAirfallLoadKgM2 = newAirfall;
+                      }
+                      if (newCombined > this.maxCombinedLoadKgM2) {
+                        this.maxCombinedLoadKgM2 = newCombined;
+                      }
+                      updatedAny = true;
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
     return updatedAny;
   }
 

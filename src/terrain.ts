@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import {
   DEPOSIT_GRID_RES,
+  NEAR_DEPOSIT_GRID_RES,
+  NEAR_DEPOSIT_SPAN_KM,
   VolcanoMorphologyId,
   VolcanoPreset,
   WORLD_HEIGHT_KM,
@@ -16,6 +18,61 @@ import {
 
 const HALF_WORLD_X = WORLD_WIDTH_KM * 0.5;
 const HALF_WORLD_Z = WORLD_HEIGHT_KM * 0.5;
+const NEAR_HALF_SPAN_KM = NEAR_DEPOSIT_SPAN_KM * 0.5;
+const NEAR_BLEND_INNER_KM = NEAR_HALF_SPAN_KM - 6.0;
+
+const ISOPACH_VERTEX_SHADER = /* glsl */ `
+  varying vec2 vUv;
+  #include <fog_pars_vertex>
+  void main() {
+    vUv = uv;
+    vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+    gl_Position = projectionMatrix * mvPosition;
+    #include <fog_vertex>
+  }
+`;
+
+const ISOPACH_FRAGMENT_SHADER = /* glsl */ `
+  uniform sampler2D uRegionalMap;
+  uniform sampler2D uNearMap;
+  uniform float uUseNear;
+  uniform vec2 uVentXZ;
+  uniform float uWorldWidthKm;
+  uniform float uWorldHeightKm;
+  uniform float uNearHalfSpanKm;
+  uniform float uNearBlendInnerKm;
+
+  varying vec2 vUv;
+  #include <fog_pars_fragment>
+
+  void main() {
+    vec4 regCol = texture2D(uRegionalMap, vUv);
+    vec4 col = regCol;
+
+    if (uUseNear > 0.5) {
+      float xKm = (vUv.x - 0.5) * uWorldWidthKm;
+      float zKm = (0.5 - vUv.y) * uWorldHeightKm;
+      vec2 dKm = vec2(xKm - uVentXZ.x, zKm - uVentXZ.y);
+      float dInf = max(abs(dKm.x), abs(dKm.y));
+      if (dInf < uNearHalfSpanKm) {
+        vec2 nearUv = vec2(
+          (dKm.x + uNearHalfSpanKm) / (2.0 * uNearHalfSpanKm),
+          1.0 - (dKm.y + uNearHalfSpanKm) / (2.0 * uNearHalfSpanKm)
+        );
+        vec4 nearCol = texture2D(uNearMap, nearUv);
+        float blend = smoothstep(uNearBlendInnerKm, uNearHalfSpanKm, dInf);
+        vec4 nearPre = vec4(nearCol.rgb * nearCol.a, nearCol.a);
+        vec4 regPre = vec4(regCol.rgb * regCol.a, regCol.a);
+        vec4 mixedPre = mix(nearPre, regPre, blend);
+        col = mixedPre.a > 1e-4 ? vec4(mixedPre.rgb / mixedPre.a, mixedPre.a) : vec4(0.0);
+      }
+    }
+
+    if (col.a <= 0.004) discard;
+    gl_FragColor = col;
+    #include <fog_fragment>
+  }
+`;
 
 // Single unified, un-spliced 16x16 seamless chunk grid across full GEBCO (2,608.35 x 2,783.0 km)
 // Each chunk is ~163.0 x 173.9 km:
@@ -271,10 +328,12 @@ export class VolcanicTerrain {
   private readonly chunks: TerrainChunk[] = [];
   private readonly terrainMat: THREE.MeshStandardMaterial;
   private readonly wireMat: THREE.MeshBasicMaterial;
-  private readonly isopachMat: THREE.MeshBasicMaterial;
+  private readonly isopachMat: THREE.ShaderMaterial;
   private readonly rangeRingsGroup = new THREE.Group();
   private readonly depositTexture: THREE.DataTexture;
   private readonly depositPixels: Uint8Array;
+  private readonly nearDepositTexture: THREE.DataTexture;
+  private readonly nearDepositPixels: Uint8Array;
   private readonly regionalVolcanoEntries: VolcanoMarkerEntry[] = [];
 
   private activePreset: VolcanoPreset;
@@ -319,10 +378,39 @@ export class VolcanicTerrain {
     this.depositTexture.minFilter = THREE.LinearFilter;
     this.depositTexture.needsUpdate = true;
 
-    this.isopachMat = new THREE.MeshBasicMaterial({
-      map: this.depositTexture,
+    // Nested high-resolution 257x257 DataTexture for ±60 km near-vent isopach detail (468.75 m texels)
+    this.nearDepositPixels = new Uint8Array(NEAR_DEPOSIT_GRID_RES * NEAR_DEPOSIT_GRID_RES * 4);
+    this.nearDepositTexture = new THREE.DataTexture(
+      this.nearDepositPixels,
+      NEAR_DEPOSIT_GRID_RES,
+      NEAR_DEPOSIT_GRID_RES,
+      THREE.RGBAFormat
+    );
+    this.nearDepositTexture.magFilter = THREE.LinearFilter;
+    this.nearDepositTexture.minFilter = THREE.LinearFilter;
+    this.nearDepositTexture.wrapS = THREE.ClampToEdgeWrapping;
+    this.nearDepositTexture.wrapT = THREE.ClampToEdgeWrapping;
+    this.nearDepositTexture.needsUpdate = true;
+
+    this.isopachMat = new THREE.ShaderMaterial({
+      uniforms: THREE.UniformsUtils.merge([
+        THREE.UniformsLib.fog,
+        {
+          uRegionalMap: { value: this.depositTexture },
+          uNearMap: { value: this.nearDepositTexture },
+          uUseNear: { value: 0.0 },
+          uVentXZ: { value: new THREE.Vector2(initialPreset.ventXKm, initialPreset.ventZKm) },
+          uWorldWidthKm: { value: WORLD_WIDTH_KM },
+          uWorldHeightKm: { value: WORLD_HEIGHT_KM },
+          uNearHalfSpanKm: { value: NEAR_HALF_SPAN_KM },
+          uNearBlendInnerKm: { value: NEAR_BLEND_INNER_KM },
+        },
+      ]),
+      vertexShader: ISOPACH_VERTEX_SHADER,
+      fragmentShader: ISOPACH_FRAGMENT_SHADER,
       transparent: true,
       depthWrite: false,
+      fog: true,
       polygonOffset: true,
       polygonOffsetFactor: -2,
       polygonOffsetUnits: -3,
@@ -917,6 +1005,10 @@ export class VolcanicTerrain {
 
     const ventPos = this.getVentPosition();
     this.ventGlowMesh.position.set(ventPos.x, ventPos.y + 0.08, ventPos.z);
+    (this.isopachMat.uniforms.uVentXZ.value as THREE.Vector2).set(
+      this.activePreset.ventXKm,
+      this.activePreset.ventZKm
+    );
 
     this.rebuildRangeRings();
     this.rebuildLandmarks();
@@ -1048,7 +1140,10 @@ export class VolcanicTerrain {
     }
   }
 
-  public updateIsopachTexture(depositGrid: Float32Array): void {
+  public updateIsopachTexture(
+    depositGrid: Float32Array,
+    nearDepositGrid?: Float32Array | null
+  ): void {
     for (let gz = 0; gz < DEPOSIT_GRID_RES; gz++) {
       const texRow = DEPOSIT_GRID_RES - 1 - gz;
       for (let gx = 0; gx < DEPOSIT_GRID_RES; gx++) {
@@ -1062,6 +1157,30 @@ export class VolcanicTerrain {
       }
     }
     this.depositTexture.needsUpdate = true;
+
+    if (nearDepositGrid) {
+      for (let gz = 0; gz < NEAR_DEPOSIT_GRID_RES; gz++) {
+        const texRow = NEAR_DEPOSIT_GRID_RES - 1 - gz;
+        const rowOff = gz * NEAR_DEPOSIT_GRID_RES;
+        for (let gx = 0; gx < NEAR_DEPOSIT_GRID_RES; gx++) {
+          const mass = nearDepositGrid[rowOff + gx];
+          const [r, g, b, a] = depositToRGBA(mass);
+          const offset = (texRow * NEAR_DEPOSIT_GRID_RES + gx) * 4;
+          this.nearDepositPixels[offset] = r;
+          this.nearDepositPixels[offset + 1] = g;
+          this.nearDepositPixels[offset + 2] = b;
+          this.nearDepositPixels[offset + 3] = a;
+        }
+      }
+      this.nearDepositTexture.needsUpdate = true;
+      (this.isopachMat.uniforms.uVentXZ.value as THREE.Vector2).set(
+        this.activePreset.ventXKm,
+        this.activePreset.ventZKm
+      );
+      this.isopachMat.uniforms.uUseNear.value = 1.0;
+    } else {
+      this.isopachMat.uniforms.uUseNear.value = 0.0;
+    }
   }
 
   public updateVentPulse(elapsedSec: number, eruptionIntensity: number): void {

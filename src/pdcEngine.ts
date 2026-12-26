@@ -1,7 +1,15 @@
 import * as THREE from 'three';
 import { GRAVITY, sampleTropicalAtmosphere } from './atmosphere';
+import { sampleNestedDepositGrid } from './contours';
 import { VolcanicTerrain } from './terrain';
-import { DEPOSIT_GRID_RES, SimulationParams, WORLD_HEIGHT_KM, WORLD_WIDTH_KM } from './types';
+import {
+  DEPOSIT_GRID_RES,
+  NEAR_DEPOSIT_GRID_RES,
+  NEAR_DEPOSIT_SPAN_KM,
+  SimulationParams,
+  WORLD_HEIGHT_KM,
+  WORLD_WIDTH_KM,
+} from './types';
 
 export const IGNIMBRITE_BULK_DENSITY_KGM3 = 1350.0; // Unconsolidated Pinatubo-type valley ignimbrite (kg/m^3)
 const PDC_BULK_FLOW_DENSITY_KGM3 = 18.0; // Effective density of dense pyroclastic flow + basal surge (kg/m^3)
@@ -13,6 +21,11 @@ const HALF_WORLD_Z = WORLD_HEIGHT_KM * 0.5;
 const CELL_SIZE_X_M = (WORLD_WIDTH_KM * 1000.0) / (DEPOSIT_GRID_RES - 1);
 const CELL_SIZE_Z_M = (WORLD_HEIGHT_KM * 1000.0) / (DEPOSIT_GRID_RES - 1);
 const CELL_AREA_M2 = CELL_SIZE_X_M * CELL_SIZE_Z_M;
+
+// Nested high-resolution near-vent PDC ignimbrite grid (±60 km around active vent -> 468.75 m cells)
+const NEAR_HALF_SPAN_KM = NEAR_DEPOSIT_SPAN_KM * 0.5;
+const NEAR_CELL_SIZE_M = (NEAR_DEPOSIT_SPAN_KM * 1000.0) / (NEAR_DEPOSIT_GRID_RES - 1);
+const NEAR_CELL_AREA_M2 = NEAR_CELL_SIZE_M * NEAR_CELL_SIZE_M;
 
 const PDC_INACTIVE = 0;
 const PDC_BOILING = 1; // Collapsing collar / fountain slumping onto crater rim & upper flanks
@@ -146,8 +159,12 @@ export interface PdcStats {
  */
 export class PyroclasticFlowEngine {
   public readonly points: THREE.Points;
-  /** Dedicated PDC ignimbrite mass-load grid (kg/m^2) — future lahar source material */
+  /** Regional full-GEBCO PDC ignimbrite mass-load grid (kg/m^2) — future lahar source material */
   public readonly pdcDepositGrid = new Float32Array(DEPOSIT_GRID_RES * DEPOSIT_GRID_RES);
+  /** Nested high-resolution near-vent PDC ignimbrite mass-load grid (257x257, 468.75 m cells, ±60 km around vent) */
+  public readonly nearPdcDepositGrid = new Float32Array(
+    NEAR_DEPOSIT_GRID_RES * NEAR_DEPOSIT_GRID_RES
+  );
 
   private readonly positions = new Float32Array(MAX_PDC_PARTICLES * 3);
   private readonly sizes = new Float32Array(MAX_PDC_PARTICLES);
@@ -257,29 +274,40 @@ export class PyroclasticFlowEngine {
     this.states.fill(PDC_INACTIVE);
     this.alphas.fill(0);
     this.pdcDepositGrid.fill(0);
+    this.nearPdcDepositGrid.fill(0);
     this.syncGeometry();
   }
 
   /**
+   * Returns the nested high-resolution near-vent PDC ignimbrite load grid (257x257, kg/m^2).
+   */
+  public getNearPdcDepositGrid(): Float32Array {
+    return this.nearPdcDepositGrid;
+  }
+
+  /**
+   * Bilinearly samples accumulated PDC ignimbrite fill thickness (meters) at world (xKm, zKm),
+   * using the 468.75 m near-vent nest inside ±54 km, smoothly blended across [54, 60] km
+   * into the full-GEBCO regional grid.
+   */
+  public sampleFillMetersAtWorldKm(xKm: number, zKm: number): number {
+    const loadKgM2 = sampleNestedDepositGrid(
+      this.pdcDepositGrid,
+      this.nearPdcDepositGrid,
+      this.ventXKm,
+      this.ventZKm,
+      xKm,
+      zKm
+    );
+    return loadKgM2 / IGNIMBRITE_BULK_DENSITY_KGM3;
+  }
+
+  /**
    * Bilinearly samples accumulated PDC ignimbrite thickness (meters) at (xKm, zKm).
+   * Delegates to the unified nested high-resolution near-vent / regional sampler.
    */
   public sampleIgnimbriteThicknessM(xKm: number, zKm: number): number {
-    const maxIdx = DEPOSIT_GRID_RES - 1;
-    const fx = ((xKm + HALF_WORLD_X) / WORLD_WIDTH_KM) * maxIdx;
-    const fz = ((zKm + HALF_WORLD_Z) / WORLD_HEIGHT_KM) * maxIdx;
-    if (fx < 0 || fx > maxIdx || fz < 0 || fz > maxIdx) return 0;
-    const x0 = Math.floor(fx);
-    const z0 = Math.floor(fz);
-    const x1 = Math.min(maxIdx, x0 + 1);
-    const z1 = Math.min(maxIdx, z0 + 1);
-    const tx = fx - x0;
-    const tz = fz - z0;
-    const v00 = this.pdcDepositGrid[z0 * DEPOSIT_GRID_RES + x0];
-    const v10 = this.pdcDepositGrid[z0 * DEPOSIT_GRID_RES + x1];
-    const v01 = this.pdcDepositGrid[z1 * DEPOSIT_GRID_RES + x0];
-    const v11 = this.pdcDepositGrid[z1 * DEPOSIT_GRID_RES + x1];
-    const loadKgM2 = v00 + (v10 - v00) * tx + ((v01 + (v11 - v01) * tx) - (v00 + (v10 - v00) * tx)) * tz;
-    return loadKgM2 / IGNIMBRITE_BULK_DENSITY_KGM3;
+    return this.sampleFillMetersAtWorldKm(xKm, zKm);
   }
 
   /**
@@ -623,6 +651,40 @@ export class PyroclasticFlowEngine {
         this.pdcDepositGrid[cellIdx] = updated;
         if (updated > this.maxDepositKgM2) {
           this.maxDepositKgM2 = updated;
+        }
+      }
+    }
+
+    // Mirror exact mass onto the nested 257x257 near-vent grid (468.75 m cells) for true
+    // canyon valley-filling topographic feedback and high-resolution fill thickness telemetry
+    const nfx =
+      ((xKm - this.ventXKm + NEAR_HALF_SPAN_KM) / NEAR_DEPOSIT_SPAN_KM) *
+      (NEAR_DEPOSIT_GRID_RES - 1);
+    const nfz =
+      ((zKm - this.ventZKm + NEAR_HALF_SPAN_KM) / NEAR_DEPOSIT_SPAN_KM) *
+      (NEAR_DEPOSIT_GRID_RES - 1);
+    const ncx = Math.round(nfx);
+    const ncz = Math.round(nfz);
+    if (
+      ncx >= -1 &&
+      ncx <= NEAR_DEPOSIT_GRID_RES &&
+      ncz >= -1 &&
+      ncz <= NEAR_DEPOSIT_GRID_RES
+    ) {
+      const nearLoadKgM2 = massKg / NEAR_CELL_AREA_M2;
+      for (let dz = -1; dz <= 1; dz++) {
+        const gz = ncz + dz;
+        if (gz < 0 || gz >= NEAR_DEPOSIT_GRID_RES) continue;
+        const rowOff = gz * NEAR_DEPOSIT_GRID_RES;
+        for (let dx = -1; dx <= 1; dx++) {
+          const gx = ncx + dx;
+          if (gx < 0 || gx >= NEAR_DEPOSIT_GRID_RES) continue;
+          const cellIdx = rowOff + gx;
+          const updated = this.nearPdcDepositGrid[cellIdx] + nearLoadKgM2 * kernel[dz + 1][dx + 1];
+          this.nearPdcDepositGrid[cellIdx] = updated;
+          if (updated > this.maxDepositKgM2) {
+            this.maxDepositKgM2 = updated;
+          }
         }
       }
     }

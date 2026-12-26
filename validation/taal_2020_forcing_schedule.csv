@@ -1,0 +1,36 @@
+# Taal Volcano — January 12–13, 2020 Phreatomagmatic Eruption (13:00 PHT Jan 12 to 05:00 PHT Jan 13 + 2 h settling)
+# Ready to import into TephraPH WebGL ("Time-Variable Forcing" -> Load CSV).
+#
+# CALIBRATED MASS-CONSERVING PULSATING SCHEDULE (verified via Hermite integration in simulation.ts):
+#   - T = 0 min corresponds to 13:00 PHT (05:00 UTC) on January 12, 2020 (PHIVOLCS Table 2 onset).
+#   - Models 4 paroxysmal bursts (peak MER 0.85–1.50 x 10^7 kg/s -> coupled top 16.5 km ASL, obs 16–21 km)
+#     separated by ~0.11–0.14 x 10^7 kg/s inter-burst troughs so the 16 h integral matches observed VEI 4 volumes:
+#       * Airfall solid mass = 7.50 x 10^10 kg (0.075 km^3 @ 1000 kg/m^3; obs Balangue-Tarriela 0.057–0.090 km^3)
+#       * PDC solid mass     = 2.57 x 10^10 kg (0.0190 km^3 @ 1350 kg/m^3; obs Lagmay et al. 2021 0.019 ± 0.003 km^3)
+#   - Winds calibrated to PAGASA Tanay WMO 98433 (NOAA IGRA2) 2020-01-12 12Z (20:00 PHT) & 2020-01-13 00Z soundings:
+#     NNE jet (24–26 m/s toward 20–24 deg, shearing -18 deg to ~2–6 deg at 14–17 km) during paroxysmal bursts,
+#     and SW low-level drift (215–225 deg) during early phreatic onset and Jan 13 morning waning lava fountaining
+#     (depositing proximal wet ash across Agoncillo, Laurel, San Nicolas, and Lemery).
+#   - pdc_pct = 24–30% (weighted mean 25.5%), pdc_mu = 0.126 (exact measured H/L = 360 m / 2858 m; Lagmay et al. 2021).
+#   - wet_agg_pct = 35% balances proximal wet clumping with realistic 0.1–0.5 cm distal Metro Manila fine ash.
+time_min,column_height_km,mer,mean_phi,magma_temp_c,gas_wt_pct,wet_agg_pct,wind_speed_ms,wind_dir_deg,wind_shear_deg,eddy_diffusivity_m2s,suzuki_a,ftt_sec,pdc_pct,pdc_mu,rh_pct,precip_mm_hr
+0,1.0,0.015,3.2,850,5.5,35,20,220,0,4000,3.2,3600,0,0.126,72,0.2
+60,1.8,0.030,3.2,850,5.5,35,20,220,0,4000,3.2,3600,12,0.126,69,0.4
+180,8.5,0.11,3.1,850,5.8,35,22,24,-18,5200,3.4,3600,24,0.126,75,0.2
+240,11.5,0.13,3.1,850,5.8,35,24,24,-18,5500,3.5,3600,25,0.126,80,0.1
+255,16.5,1.25,3.0,850,6.0,35,26,24,-20,6000,3.6,3600,30,0.126,82,0.1
+272,11.0,0.12,3.1,850,5.8,35,24,24,-18,5500,3.4,3600,25,0.126,84,0.1
+372,11.0,0.12,3.1,850,5.8,35,25,22,-18,5500,3.4,3600,25,0.126,86,0.1
+390,18.0,1.50,3.0,850,6.0,35,26,20,-18,6000,3.6,3600,30,0.126,87,0.0
+408,11.5,0.13,3.1,850,5.8,35,25,20,-18,5500,3.4,3600,25,0.126,88,0.0
+522,11.0,0.12,3.1,850,5.8,35,25,20,-18,5500,3.4,3600,25,0.126,90,0.0
+540,16.5,1.20,3.0,850,6.0,35,26,20,-18,5800,3.5,3600,30,0.126,91,0.0
+558,11.0,0.12,3.1,850,5.8,35,24,22,-16,5200,3.4,3600,25,0.126,92,0.0
+675,10.0,0.11,3.1,850,5.6,35,24,24,-16,5000,3.3,3600,25,0.126,92,0.0
+690,15.0,0.85,3.0,850,5.8,35,25,24,-16,5500,3.5,3600,29,0.126,92,0.0
+706,9.5,0.12,3.1,850,5.5,35,24,225,0,4800,3.3,3600,24,0.126,92,0.0
+780,6.5,0.18,2.9,850,5.2,35,22,225,0,4800,3.2,3600,24,0.126,92,0.0
+860,4.5,0.14,2.8,900,4.5,35,22,225,0,4500,3.0,3600,20,0.126,92,0.0
+930,2.0,0.04,2.6,920,4.0,35,22,225,0,4000,2.8,3600,0,0.126,93,0.0
+960,0.5,0.0,2.6,920,4.0,35,22,225,0,4000,2.8,3600,0,0.126,93,0.0
+1080,0.5,0.0,2.6,920,4.0,35,22,225,0,4000,2.8,3600,0,0.126,93,0.0

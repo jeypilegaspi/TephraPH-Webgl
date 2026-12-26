@@ -1,0 +1,28 @@
+# Taal Volcano — January 12–13, 2020 Phreatomagmatic Eruption Observed Tephra Deposit
+# Directly importable into TephraPH WebGL ("Import Deposit Map" -> CSV/Table).
+# NOTE: All data columns are strictly numeric as required by src/depositImport.ts.
+# Full site labels, isopach contour areas (Table 3), and citations are in validation/taal_2020_station_records.csv.
+#
+# Primary Sources:
+#   - Balangue-Tarriela et al. (2022), Bulletin of Volcanology 84:35 (PMC8889389), Fig. 3, Fig. 4, Table 3
+#   - Lagmay et al. (2021), Scientific Reports 11:15703 (PMC8333357)
+#   - Dry bulk density conversion: ~1000 kg/m^3 (10 kg/m^2 per cm; wet ash up to 1300-1500 kg/m^3)
+lat,lon,thickness_cm,mass_kg_m2
+14.0200,120.9950,45.0,450.0
+13.9935,121.0119,90.0,900.0
+13.9347,120.9278,11.0,110.0
+14.0480,120.9330,10.0,100.0
+14.0933,121.0189,4.0,40.0
+13.9240,120.9510,5.0,50.0
+13.8828,120.9144,4.0,40.0
+14.1003,120.9383,2.5,25.0
+14.0861,121.1497,2.0,20.0
+14.2306,120.9756,0.5,5.0
+13.9411,121.1631,0.25,2.5
+14.2117,121.1653,1.0,10.0
+14.3122,121.1114,0.8,8.0
+14.3294,120.9367,1.0,10.0
+14.4081,121.0415,0.3,3.0
+14.5586,121.1361,0.2,2.0
+14.6507,121.0494,0.1,1.0
+14.7000,121.0800,0.05,0.5

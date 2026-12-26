@@ -211,6 +211,8 @@ export const WORLD_SCALE = 1; // 1 Three.js unit = 1 km
 export const DEFAULT_ERUPTION_MINUTES = 120;
 export const DEFAULT_SIM_MINUTES = 180;
 export const DEPOSIT_GRID_RES = 385; // Full-GEBCO deposit grid (~6.8 x 7.2 km cells; exact erf() near-vent mass conservation)
+export const NEAR_DEPOSIT_GRID_RES = 257; // Nested high-resolution near-vent deposit grid (468.75 m cells, ±60 km around active vent)
+export const NEAR_DEPOSIT_SPAN_KM = 120.0; // Total side length of nested near-vent grid (±60 km centered on [ventXKm, ventZKm])
 
 /**
  * Projects geographic (lat, lon) in degrees to full-GEBCO world (xKm, zKm)

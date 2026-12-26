@@ -1,0 +1,31 @@
+# Mount Pinatubo — June 15, 1991 Climactic Eruption (13:42–22:42 PHT + 3 h post-eruption settling)
+# Ready to import into TephraPH WebGL ("Time-Variable Forcing" -> Load CSV).
+#
+# CALIBRATED MASS-CONSERVING SCHEDULE (verified via Hermite integration in simulation.ts):
+#   - T = 0 min corresponds to 13:42 PHT (05:42 UTC) on June 15, 1991 (climactic onset; Wolfe & Hoblitt 1996).
+#   - Integrated solid tephra budget: Total = 1.177 x 10^13 kg
+#       * Airfall solid mass = 4.46 x 10^12 kg (4.06 km^3 @ 1100 kg/m^3; obs Paladio-Melosantos 3.4–4.4 km^3)
+#       * PDC solid mass     = 7.31 x 10^12 kg (5.41 km^3 @ 1350 kg/m^3; obs Scott et al. 5.5 ± 0.5 km^3)
+#   - mer is in units of x10^7 kg/s (peak 125 = 1.25 x 10^9 kg/s during sharp 13:42–15:45 PHT climax;
+#     coupled 1D MTT/Woods/FPLUME top = 35.5 km ASL, LNB = 24.0 km ASL vs obs 34–40 km top).
+#   - wind_dir_deg = azimuth wind blows TOWARD at z=0 km; wind_shear_deg adds across 0..18 km ASL and caps at z >= 18 km
+#     (so wind_dir_deg + wind_shear_deg is the exact stratospheric azimuth above 18 km).
+#     Calibrated to Cubi Point NAS Fig. 14C Typhoon Yunya profile (120–155 deg SE/SSE at 0–5 km feeding Pampanga,
+#     Bataan & Manila) beneath strong W/WSW stratospheric easterlies (landing fine ash onto South China Sea cores
+#     17920–17923, 17953, and SCS-C at 586 km WSW without over-dumping on Olongapo/Subic), with climax umbrella
+#     eddy diffusivity K_h = 15,000 m^2/s representing the 250 km radial umbrella intrusion (Costa et al. 2013).
+#   - pdc_pct = 63–65% during climax (weighted mean 62.1%), pdc_mu = 0.08 (observed H/L = 1:11 to 1:14).
+#   - wet_agg_pct = 35%, rh_pct = 94–96%, precip_mm_hr = 4–30 mm/h (Typhoon Yunya convective rain).
+time_min,column_height_km,mer,mean_phi,magma_temp_c,gas_wt_pct,wet_agg_pct,wind_speed_ms,wind_dir_deg,wind_shear_deg,eddy_diffusivity_m2s,suzuki_a,ftt_sec,pdc_pct,pdc_mu,rh_pct,precip_mm_hr
+0,22.0,15.0,2.4,785,5.8,35,28,135,155,10000,3.8,3600,50,0.08,94,18.0
+15,33.0,80.0,2.0,785,6.0,35,30,138,154,14000,4.0,3600,63,0.08,95,24.0
+45,36.0,120.0,1.8,785,6.0,35,31,142,152,16000,4.2,3600,65,0.08,95,28.0
+90,38.0,125.0,1.8,785,6.0,35,32,145,150,16000,4.2,3600,65,0.08,94,30.0
+125,35.0,92.0,1.9,785,5.9,35,31,150,145,15000,4.0,3600,65,0.08,94,26.0
+165,31.0,50.0,2.1,785,5.8,35,30,158,136,13000,3.8,3600,64,0.08,94,22.0
+210,26.0,28.0,2.3,785,5.5,35,29,168,124,11000,3.6,3600,60,0.08,95,16.0
+300,20.0,12.5,2.6,785,5.2,35,27,180,110,9000,3.4,3600,52,0.08,95,10.0
+420,14.0,4.5,2.9,785,4.8,35,25,190,98,7000,3.2,3600,35,0.08,95,6.0
+540,8.0,1.0,3.2,785,4.5,35,23,200,85,6000,3.0,3600,0,0.08,96,4.0
+545,0.5,0.0,3.2,785,4.5,35,22,200,85,6000,3.0,3600,0,0.08,96,3.0
+720,0.5,0.0,3.2,785,4.5,35,22,200,85,6000,3.0,3600,0,0.08,96,2.0

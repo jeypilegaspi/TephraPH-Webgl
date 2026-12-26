@@ -91,7 +91,8 @@ export interface LoadedWrfWindGrid {
  *  2. 'wrf-netcdf': Direct 4D quadrilinear interpolation of loaded WRF-ARW wrfout_d01_*.nc
  *     (NetCDF-3 Classic / 64-bit Offset) or extracted .wrfwind.json wind fields with Arakawa-C
  *     destaggering and COSALPHA/SINALPHA grid-to-earth rotation.
- *  3. 'simple-1d': Original 1D tropical jet + linear directional shear profile.
+ *  3. 'simple-1d': 1D tropical tropopause jet (sustained stratospheric flow above 15 km)
+ *     + tropospheric directional shear capped at the 18 km tropopause.
  */
 export class WrfWindModel {
   // d01 Full-GEBCO regional terrain & slope cache (129x129 across WORLD_WIDTH_KM x WORLD_HEIGHT_KM)
@@ -363,7 +364,7 @@ export class WrfWindModel {
       return this.sampleLoadedWrfGrid(this.loadedGrid, xKm, zKm, altKmASL, simMinutes, out);
     }
 
-    // Mode 3: Legacy 1D tropical jet + linear directional shear
+    // Mode 3: 1D tropical jet (sustained stratospheric floor) + tropospheric directional shear capped at 18 km
     if (mode === 'simple-1d') {
       return this.sampleFreeAtmosphereKmMin(altKmASL, simMinutes, params, out, useNaturalGusts);
     }
@@ -646,6 +647,13 @@ export class WrfWindModel {
 
   /**
    * Free-atmosphere synoptic/geostrophic tropical jet wind profile (km/min).
+   * - Speed profile (C^1-continuous at the 15 km tropical tropopause jet peak):
+   *   - Troposphere (z <= 15 km): 0.23 + 0.77 * exp(-((z - 15) / 8.5)^2)
+   *   - Stratosphere (z > 15 km): 0.70 + 0.30 * exp(-((z - 15) / 7.5)^2),
+   *     sustaining a realistic ~70% stratospheric wind floor across 25-38 km ASL.
+   * - Directional shear: linear across the troposphere (0-18 km) and capped at 1.0
+   *   above 18 km ASL so windDirectionDeg + windShearDeg is the exact stratospheric
+   *   azimuth for all z >= 18 km.
    */
   private sampleFreeAtmosphereKmMin(
     altitudeKmASL: number,
@@ -655,15 +663,20 @@ export class WrfWindModel {
     useNaturalGusts: boolean
   ): THREE.Vector3 {
     const z = altitudeKmASL > 0 ? altitudeKmASL : 0;
-    const dzJet = (z - 15.0) * 0.11764705882352941; // / 8.5
-    const jetFactor = 0.23 + 0.77 * Math.exp(-(dzJet * dzJet));
+    let jetFactor: number;
+    if (z <= 15.0) {
+      const dzJet = (z - 15.0) * 0.11764705882352941; // / 8.5
+      jetFactor = 0.23 + 0.77 * Math.exp(-(dzJet * dzJet));
+    } else {
+      const dzStrat = (z - 15.0) * 0.13333333333333333; // / 7.5
+      jetFactor = 0.7 + 0.3 * Math.exp(-(dzStrat * dzStrat));
+    }
     const gustMod = useNaturalGusts
       ? 1.0 + 0.1 * Math.sin(simMinutes * 0.065 + z * 0.25)
       : 1.0;
     const speedKmPerMin = params.windSpeedMs * jetFactor * gustMod * 0.06;
 
-    const rawRatio = z * 0.04;
-    const altRatio = rawRatio > 1.45 ? 1.45 : rawRatio;
+    const altRatio = z >= 18.0 ? 1.0 : z / 18.0;
     const temporalShiftDeg = useNaturalGusts ? 8.0 * Math.sin(simMinutes * 0.035) : 0.0;
     const azimuthRad =
       (params.windDirectionDeg + params.windShearDeg * altRatio + temporalShiftDeg) *

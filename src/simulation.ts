@@ -1,13 +1,17 @@
 import * as THREE from 'three';
 import {
   DEPOSIT_GRID_RES,
+  DepositLayerMode,
   EffectiveSimState,
+  NEAR_DEPOSIT_GRID_RES,
+  NEAR_DEPOSIT_SPAN_KM,
   SimulationParams,
   SimulationStats,
   WORLD_HEIGHT_KM,
   WORLD_WIDTH_KM,
 } from './types';
 import { VolcanicTerrain } from './terrain';
+import { sampleNestedDepositGrid } from './contours';
 import { sampleWindVectorKmPerMin } from './windArrows';
 import {
   computeClastDensityKgM3,
@@ -30,6 +34,11 @@ const HALF_WORLD_Z = WORLD_HEIGHT_KM * 0.5;
 const CELL_SIZE_X_M = (WORLD_WIDTH_KM * 1000.0) / (DEPOSIT_GRID_RES - 1);
 const CELL_SIZE_Z_M = (WORLD_HEIGHT_KM * 1000.0) / (DEPOSIT_GRID_RES - 1);
 const CELL_AREA_M2 = CELL_SIZE_X_M * CELL_SIZE_Z_M;
+
+// Nested high-resolution near-vent deposit grid (±60 km around active vent -> 468.75 m cells)
+const NEAR_HALF_SPAN_KM = NEAR_DEPOSIT_SPAN_KM * 0.5;
+const NEAR_CELL_SIZE_M = (NEAR_DEPOSIT_SPAN_KM * 1000.0) / (NEAR_DEPOSIT_GRID_RES - 1);
+const NEAR_CELL_AREA_M2 = NEAR_CELL_SIZE_M * NEAR_CELL_SIZE_M;
 
 // Particle physical lifecycle states
 const STATE_INACTIVE = 0;
@@ -172,6 +181,15 @@ export class Tephra4DSimulation {
   /** FALL3D-8.0 wet-deposited airfall tephra grid (below-cloud ABL rainout scavenging for d <= 100 um) in kg/m^2 */
   public readonly wetDepositGrid = new Float32Array(DEPOSIT_GRID_RES * DEPOSIT_GRID_RES);
 
+  /** Nested high-resolution near-vent combined deposit grid (257x257, 468.75 m cells, ±60 km around vent) in kg/m^2 */
+  public readonly nearDepositGrid = new Float32Array(NEAR_DEPOSIT_GRID_RES * NEAR_DEPOSIT_GRID_RES);
+  /** Nested high-resolution near-vent pure atmospheric ADS tephra-fall grid (257x257, 468.75 m cells) in kg/m^2 */
+  public readonly nearTephraFallGrid = new Float32Array(NEAR_DEPOSIT_GRID_RES * NEAR_DEPOSIT_GRID_RES);
+  /** Nested high-resolution near-vent dry airfall deposit grid (257x257, 468.75 m cells) in kg/m^2 */
+  public readonly nearDryDepositGrid = new Float32Array(NEAR_DEPOSIT_GRID_RES * NEAR_DEPOSIT_GRID_RES);
+  /** Nested high-resolution near-vent wet rainout deposit grid (257x257, 468.75 m cells) in kg/m^2 */
+  public readonly nearWetDepositGrid = new Float32Array(NEAR_DEPOSIT_GRID_RES * NEAR_DEPOSIT_GRID_RES);
+
   // Render buffer attributes
   private readonly positions = new Float32Array(MAX_PARTICLES * 3);
   private readonly sizes = new Float32Array(MAX_PARTICLES);
@@ -312,10 +330,81 @@ export class Tephra4DSimulation {
     this.tephraFallGrid.fill(0);
     this.dryDepositGrid.fill(0);
     this.wetDepositGrid.fill(0);
+    this.nearDepositGrid.fill(0);
+    this.nearTephraFallGrid.fill(0);
+    this.nearDryDepositGrid.fill(0);
+    this.nearWetDepositGrid.fill(0);
     this.depositDirty = true;
     this.pdcEngine.reset();
     this.adsSolver.reset();
     this.syncGeometry();
+  }
+
+  /**
+   * Returns the world [ventXKm, ventZKm] anchor center of the nested ±60 km high-resolution near grids.
+   */
+  public getNearGridCenterWorldXZ(): [number, number] {
+    return [this.ventXKm, this.ventZKm];
+  }
+
+  /**
+   * Unified nested bilinear sampler combining a regional 385x385 grid and a nested 257x257 near-vent grid.
+   * Inside ±54 km of the active vent, samples the 468.75 m near grid; across [54 km, 60 km], smoothly
+   * blends into the full-GEBCO regional grid; outside ±60 km, samples the regional grid.
+   */
+  public sampleGridWithNearNest(
+    regionalGrid: Float32Array,
+    nearGrid: Float32Array,
+    xKm: number,
+    zKm: number
+  ): number {
+    return sampleNestedDepositGrid(
+      regionalGrid,
+      nearGrid,
+      this.ventXKm,
+      this.ventZKm,
+      xKm,
+      zKm
+    );
+  }
+
+  /**
+   * Unified nested bilinear deposit sampler (kg/m^2) at full-GEBCO world coordinate (xKm, zKm)
+   * for the specified layer ('total' | 'dry' | 'wet' | 'pdc').
+   */
+  public sampleDepositAtWorldKm(
+    xKm: number,
+    zKm: number,
+    layer: DepositLayerMode = 'total'
+  ): number {
+    switch (layer) {
+      case 'dry':
+        return this.sampleGridWithNearNest(this.dryDepositGrid, this.nearDryDepositGrid, xKm, zKm);
+      case 'wet':
+        return this.sampleGridWithNearNest(this.wetDepositGrid, this.nearWetDepositGrid, xKm, zKm);
+      case 'pdc':
+        return this.sampleGridWithNearNest(
+          this.pdcEngine.pdcDepositGrid,
+          this.pdcEngine.getNearPdcDepositGrid(),
+          xKm,
+          zKm
+        );
+      default:
+        return this.sampleGridWithNearNest(this.depositGrid, this.nearDepositGrid, xKm, zKm);
+    }
+  }
+
+  /**
+   * Unified nested bilinear sampler for pure atmospheric ADS airfall tephra (dry + wet, excluding PDC)
+   * in kg/m^2 at full-GEBCO world coordinate (xKm, zKm).
+   */
+  public sampleAirfallAtWorldKm(xKm: number, zKm: number): number {
+    return this.sampleGridWithNearNest(
+      this.tephraFallGrid,
+      this.nearTephraFallGrid,
+      xKm,
+      zKm
+    );
   }
 
   public getEruptionIntensity(): number {
@@ -641,7 +730,11 @@ export class Tephra4DSimulation {
       this.tephraFallGrid,
       this.depositGrid,
       this.dryDepositGrid,
-      this.wetDepositGrid
+      this.wetDepositGrid,
+      this.nearTephraFallGrid,
+      this.nearDepositGrid,
+      this.nearDryDepositGrid,
+      this.nearWetDepositGrid
     );
     if (adsUpdated) {
       this.depositDirty = true;
@@ -1104,6 +1197,43 @@ export class Tephra4DSimulation {
       }
     }
 
+    // Also mirror exact mass onto the nested 257x257 near-vent grid (468.75 m cells) when inside ±60 km
+    const nfx =
+      ((xKm - this.ventXKm + NEAR_HALF_SPAN_KM) / NEAR_DEPOSIT_SPAN_KM) *
+      (NEAR_DEPOSIT_GRID_RES - 1);
+    const nfz =
+      ((zKm - this.ventZKm + NEAR_HALF_SPAN_KM) / NEAR_DEPOSIT_SPAN_KM) *
+      (NEAR_DEPOSIT_GRID_RES - 1);
+    const ncx = Math.round(nfx);
+    const ncz = Math.round(nfz);
+    if (
+      ncx >= -1 &&
+      ncx <= NEAR_DEPOSIT_GRID_RES &&
+      ncz >= -1 &&
+      ncz <= NEAR_DEPOSIT_GRID_RES
+    ) {
+      const nearLoadKgM2 = massKg / NEAR_CELL_AREA_M2;
+      for (let dz = -1; dz <= 1; dz++) {
+        const gz = ncz + dz;
+        if (gz < 0 || gz >= NEAR_DEPOSIT_GRID_RES) continue;
+        const rowOff = gz * NEAR_DEPOSIT_GRID_RES;
+        for (let dx = -1; dx <= 1; dx++) {
+          const gx = ncx + dx;
+          if (gx < 0 || gx >= NEAR_DEPOSIT_GRID_RES) continue;
+          const cellIdx = rowOff + gx;
+          const deltaLoad = nearLoadKgM2 * kernel[dz + 1][dx + 1];
+          const updated = this.nearDepositGrid[cellIdx] + deltaLoad;
+          this.nearDepositGrid[cellIdx] = updated;
+          if (!isPdc) {
+            this.nearTephraFallGrid[cellIdx] += deltaLoad;
+          }
+          if (updated > this.maxDepositKgM2) {
+            this.maxDepositKgM2 = updated;
+          }
+        }
+      }
+    }
+
     this.depositDirty = true;
   }
 
@@ -1120,14 +1250,19 @@ export class Tephra4DSimulation {
   }
 
   public getStats(): SimulationStats {
-    const maxThicknessCm = this.maxDepositKgM2 / 10;
     const ventAtm = sampleTropicalAtmosphere(this.ventElevKmASL, this.lastSurfaceRhPct);
     const pdcStats = this.pdcEngine.getStats();
+    const maxDepositKgM2 = Math.max(
+      this.maxDepositKgM2,
+      pdcStats.maxDepositKgM2,
+      this.adsSolver.getMaxCombinedLoadKgM2()
+    );
+    const maxThicknessCm = maxDepositKgM2 / 10;
     return {
       simMinutes: this.simMinutes,
       activeParticles: this.activeCount + pdcStats.activeParticles,
       depositedParticles: this.depositedCount + pdcStats.depositedParticles,
-      maxDepositKgM2: this.maxDepositKgM2,
+      maxDepositKgM2,
       maxThicknessCm,
       phaseLabel: this.getPhaseLabel(),
       solvedTopKmASL: this.lastPlumeSolution?.topKmASL ?? this.ventElevKmASL,
