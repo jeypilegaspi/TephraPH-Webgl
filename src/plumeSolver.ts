@@ -1,11 +1,19 @@
 import * as THREE from 'three';
 import {
+  computeSaturationVaporPressurePa,
   CP_DRY_AIR,
+  CP_ICE,
+  CP_LIQUID_WATER,
   CP_SILICATE_ASH,
   CP_WATER_VAPOR,
+  EPSILON_MOIST,
   GRAVITY,
+  LATENT_HEAT_FUSION,
+  LATENT_HEAT_VAPOR,
   R_DRY_AIR,
   R_WATER_VAPOR,
+  RHO_ICE,
+  RHO_LIQUID_WATER,
   RHO_SOLID_MAGMA,
   sampleTropicalAtmosphere,
 } from './atmosphere';
@@ -25,13 +33,17 @@ export interface PlumeProfileNode {
   ambientTempK: number;
   /** Bulk mixture density in kg/m^3 */
   rhoMixKgM3: number;
-  /** Ambient air density in kg/m^3 */
+  /** Ambient moist air density in kg/m^3 */
   rhoAirKgM3: number;
   /** Buoyant acceleration g * (rho_a - rho_m) / rho_m (m/s^2) */
   buoyancyAccelMs2: number;
   /** Cumulative wind-bent centerline offset (km) */
   centerOffsetXKm: number;
   centerOffsetZKm: number;
+  /** Condensed liquid water mass fraction in plume (g/kg) */
+  liquidWaterGKg: number;
+  /** Frozen ice mass fraction in plume (g/kg) */
+  iceWaterGKg: number;
 }
 
 export interface PlumeSolution {
@@ -54,6 +66,14 @@ export interface PlumeSolution {
   umbrellaVelocityKmMin: number;
   /** Characteristic umbrella spreading radius scale (km) */
   umbrellaRadiusKm: number;
+  /** Altitude where plume water vapor first condenses (km ASL), or null if dry/unsaturated */
+  condensationLevelKmASL: number | null;
+  /** Peak condensed liquid water content in rising column (g/kg) */
+  peakLiquidWaterGKg: number;
+  /** Peak frozen ice water content in upper column (g/kg) */
+  peakIceWaterGKg: number;
+  /** FPLUME moisture-driven wet-aggregation availability factor (0..1) */
+  fplumeWetAggFactor: number;
   /** Solved vertical profile from vent to plume top */
   nodes: PlumeProfileNode[];
 }
@@ -61,15 +81,49 @@ export interface PlumeSolution {
 const tmpWind = new THREE.Vector3();
 
 /**
- * 1D Bent-Over Hot-Gas Buoyant Volcanic Plume Solver
- * (Morton-Taylor-Turner 1956; Woods 1988; Bursik 2001; Woodhouse et al. 2013).
+ * Computes FPLUME-style bulk mixture density (kg/m^3) including solid silicate ash,
+ * condensed liquid water droplets, ice crystals, water vapor, and entrained dry air.
+ */
+function computeMoistMixtureDensity(
+  solidFlux: number,
+  dryAirFlux: number,
+  vaporFlux: number,
+  liquidFlux: number,
+  iceFlux: number,
+  tempK: number,
+  pressurePa: number
+): number {
+  const totalFlux = Math.max(1e-6, solidFlux + dryAirFlux + vaporFlux + liquidFlux + iceFlux);
+  const gasFlux = dryAirFlux + vaporFlux;
+  const nSolid = solidFlux / totalFlux;
+  const nLiq = liquidFlux / totalFlux;
+  const nIce = iceFlux / totalFlux;
+  const nGas = gasFlux / totalFlux;
+  const rGas =
+    gasFlux > 1e-6
+      ? (vaporFlux * R_WATER_VAPOR + dryAirFlux * R_DRY_AIR) / gasFlux
+      : R_DRY_AIR;
+  return (
+    1.0 /
+    (nSolid / RHO_SOLID_MAGMA +
+      nLiq / RHO_LIQUID_WATER +
+      nIce / RHO_ICE +
+      (nGas * rGas * tempK) / Math.max(10.0, pressurePa))
+  );
+}
+
+/**
+ * 1D Bent-Over Moist Hot-Gas Buoyant Volcanic Plume Solver (FPLUME-1.0 / Plumeria / Woods 1988)
+ * (Morton-Taylor-Turner 1956; Woods 1988; Bursik 2001; Mastin 2007; Woodhouse et al. 2013;
+ *  Folch et al. 2016 FPLUME-1.0).
  *
- * Integrates along the bent plume centerline arc length ds:
- *  - Mass conservation with radial + cross-wind entrainment: dMa/ds = 2*pi*r*rho_a*(alpha*|U - W_par| + beta*W_perp)
- *  - Vertical & horizontal momentum conservation: d(M*w)/ds = pi*r^2*g*(rho_a - rho_m), d(M*u_h)/ds = W_h * dMa/ds
- *  - Exact steady-flow thermal energy conservation (Woods 1988):
- *      M d(c_p T)/ds = (c_pa T_a - c_p T) dMa/ds - M g (rho_a/rho_m) dz/ds + 0.5 |U - W|^2 dMa/ds
- *  - Ideal-gas expansion of hot magmatic H2O vapor + entrained air under hydrostatic barometric pressure P_a(z).
+ * Integrates conservation of mass, 3D momentum, water phases (vapor/liquid/ice), and thermal energy
+ * along the bent plume centerline arc length ds:
+ *  - Moist air entrainment: dMa/ds = 2*pi*r*rho_a(z,RH)*(alpha*|U - W_par| + beta*W_perp),
+ *    entraining both dry air (1 - q_a) and ambient tropical water vapor (q_a)
+ *  - FPLUME water phase equilibrium & latent heat release (L_v condensation, L_f freezing,
+ *    L_s deposition across 253.15–273.15 K mixed-phase zone) boosting column buoyancy in humid air
+ *  - Ideal-gas + multiphase bulk density & hydrostatic expansion work under P_a(z).
  */
 export function solveHotGasPlume(
   ventElevKmASL: number,
@@ -82,14 +136,17 @@ export function solveHotGasPlume(
   const merKgS = Math.max(1e5, params.massEruptionRate * 1e7);
   const magmaTempK = params.magmaTempC + 273.15;
   const gasFrac0 = THREE.MathUtils.clamp(params.gasMassFractionPct / 100, 0.005, 0.15);
-  const atm0 = sampleTropicalAtmosphere(ventElevKmASL);
+  const moistEnabled = params.fplumeMoistThermodynamics !== false;
+  const surfaceRhPct = moistEnabled
+    ? THREE.MathUtils.clamp(params.ambientRelHumidityPct ?? 0, 0, 100)
+    : 0;
+  const atm0 = sampleTropicalAtmosphere(ventElevKmASL, surfaceRhPct);
 
   // Pressure-balanced vent mixture density via Ideal Gas Law (volcanic H2O vapor + solid pyroclasts)
   const rhoGas0 = atm0.pressurePa / (R_WATER_VAPOR * magmaTempK);
   const rhoMix0 = 1.0 / ((1.0 - gasFrac0) / RHO_SOLID_MAGMA + gasFrac0 / rhoGas0);
 
   // Decompressed vent exit velocity: dusty-gas sound speed c_s = sqrt(n0 * R_v * T0 * gamma_eff)
-  // multiplied by a moderate decompression Mach factor (~1.45x, Kieffer 1981 / Woods 1988; ~65-275 m/s)
   const cp0 = (1.0 - gasFrac0) * CP_SILICATE_ASH + gasFrac0 * CP_WATER_VAPOR;
   const gammaEff = 1.0 + (gasFrac0 * R_WATER_VAPOR) / Math.max(1.0, cp0 - gasFrac0 * R_WATER_VAPOR);
   const dustySoundSpeed = Math.sqrt(gasFrac0 * R_WATER_VAPOR * magmaTempK * gammaEff);
@@ -101,10 +158,12 @@ export function solveHotGasPlume(
   // Mass conservation at vent: MER = pi * r0^2 * rho_mix0 * u0
   let r = Math.sqrt(merKgS / (Math.PI * rhoMix0 * uMag)); // meters
 
-  // Track conserved component mass fluxes (kg/s)
+  // Track conserved component mass fluxes (kg/s) — FPLUME multiphase water budget
   const solidFlux = merKgS * (1.0 - gasFrac0);
-  const vaporFlux = merKgS * gasFrac0;
-  let airFlux = 0;
+  let dryAirFlux = 0;
+  let vaporFlux = merKgS * gasFrac0;
+  let liquidFlux = 0;
+  let iceFlux = 0;
 
   let tempK = magmaTempK;
   let zKm = ventElevKmASL;
@@ -125,22 +184,41 @@ export function solveHotGasPlume(
   let peakBuoyancyZ = ventElevKmASL;
   let maxBuoyancy = -1e9;
 
-  for (let step = 0; step <= maxSteps; step++) {
-    const atm = sampleTropicalAtmosphere(zKm);
-    const totalFlux = solidFlux + vaporFlux + airFlux;
+  // FPLUME moisture & condensation diagnostics
+  let condensationLevelKmASL: number | null = null;
+  let peakLiquidWaterGKg = 0;
+  let peakIceWaterGKg = 0;
 
-    // Effective gas constant & specific heat of the rising gas-ash mixture
-    const totalGasFlux = vaporFlux + airFlux;
-    const gasFrac = totalGasFlux / totalFlux;
-    const rGas = (vaporFlux * R_WATER_VAPOR + airFlux * R_DRY_AIR) / Math.max(1e-6, totalGasFlux);
+  for (let step = 0; step <= maxSteps; step++) {
+    const atm = sampleTropicalAtmosphere(zKm, surfaceRhPct);
+    const totalFlux = solidFlux + dryAirFlux + vaporFlux + liquidFlux + iceFlux;
+
     const cpMix =
-      (solidFlux * CP_SILICATE_ASH + vaporFlux * CP_WATER_VAPOR + airFlux * CP_DRY_AIR) /
+      (solidFlux * CP_SILICATE_ASH +
+        dryAirFlux * CP_DRY_AIR +
+        vaporFlux * CP_WATER_VAPOR +
+        liquidFlux * CP_LIQUID_WATER +
+        iceFlux * CP_ICE) /
       totalFlux;
 
-    // Ideal Gas Law bulk mixture density at local hydrostatic barometric pressure P_a(z)
-    const rhoMix =
-      1.0 / ((1.0 - gasFrac) / RHO_SOLID_MAGMA + (gasFrac * rGas * tempK) / atm.pressurePa);
+    const rhoMix = computeMoistMixtureDensity(
+      solidFlux,
+      dryAirFlux,
+      vaporFlux,
+      liquidFlux,
+      iceFlux,
+      tempK,
+      atm.pressurePa
+    );
     const buoyancyAccel = (GRAVITY * (atm.densityKgM3 - rhoMix)) / rhoMix;
+
+    const liqGKg = (liquidFlux / totalFlux) * 1000.0;
+    const iceGKg = (iceFlux / totalFlux) * 1000.0;
+    if (liqGKg > peakLiquidWaterGKg) peakLiquidWaterGKg = liqGKg;
+    if (iceGKg > peakIceWaterGKg) peakIceWaterGKg = iceGKg;
+    if (condensationLevelKmASL === null && (liqGKg + iceGKg) > 0.05) {
+      condensationLevelKmASL = zKm;
+    }
 
     if (buoyancyAccel > 0) {
       everBuoyant = true;
@@ -169,6 +247,8 @@ export function solveHotGasPlume(
         buoyancyAccelMs2: buoyancyAccel,
         centerOffsetXKm: offsetXKm,
         centerOffsetZKm: offsetZKm,
+        liquidWaterGKg: liqGKg,
+        iceWaterGKg: iceGKg,
       });
       lastRecordedZ = zKm;
     }
@@ -198,32 +278,106 @@ export function solveHotGasPlume(
     const wPar = (ux * wx + uz * wz) * invUMag;
     const wPerp = Math.sqrt(Math.max(0, windSpeedSq - wPar * wPar));
 
-    // 1. Air entrainment mass flux increment along arc length ds (Hewett 1971 / Bursik 2001 / Woodhouse 2013)
+    // 1. Moist air entrainment mass flux increment along arc length ds (Bursik 2001 / FPLUME)
     const uEntrain = alphaRadial * Math.abs(uMag - wPar) + betaWind * wPerp;
     const dAirFlux = 2.0 * Math.PI * r * atm.densityKgM3 * uEntrain * dsM;
+    const dDryAir = dAirFlux * (1.0 - atm.specificHumidityKgKg);
+    const dAmbVapor = dAirFlux * atm.specificHumidityKgKg;
 
     // Centerline geometry step
     const dzM = w * invUMag * dsM;
     const dxM = ux * invUMag * dsM;
     const dzHorizM = uz * invUMag * dsM;
 
-    // 2. Exact Woods (1988) steady-flow thermal energy conservation:
-    //    M d(c_p T) = (c_pa T_a - c_p T) dMa - M g (rho_a/rho_m) dz + 0.5 |U - W|^2 dMa
-    const nextTotalFlux = totalFlux + dAirFlux;
-    const nextCpMix =
+    // 2. Steady-flow thermal energy conservation (Woods 1988 / Mastin 2007 / FPLUME)
+    const nextDryAirFlux = dryAirFlux + dDryAir;
+    let nextVaporFlux = vaporFlux + dAmbVapor;
+    let nextLiquidFlux = liquidFlux;
+    let nextIceFlux = iceFlux;
+    const nextTotalFlux = solidFlux + nextDryAirFlux + nextVaporFlux + nextLiquidFlux + nextIceFlux;
+
+    const nextCpBase =
       (solidFlux * CP_SILICATE_ASH +
-        vaporFlux * CP_WATER_VAPOR +
-        (airFlux + dAirFlux) * CP_DRY_AIR) /
+        nextDryAirFlux * CP_DRY_AIR +
+        nextVaporFlux * CP_WATER_VAPOR +
+        nextLiquidFlux * CP_LIQUID_WATER +
+        nextIceFlux * CP_ICE) /
       nextTotalFlux;
 
     const dvx = ux - wx;
     const dvz = uz - wz;
     const relVelSq = dvx * dvx + dvz * dvz + w * w;
 
-    const mixedEnthalpy = totalFlux * cpMix * tempK + dAirFlux * CP_DRY_AIR * atm.tempK;
+    const mixedEnthalpy = totalFlux * cpMix * tempK + dAirFlux * atm.cpAirJKgK * atm.tempK;
     const expansionWork = totalFlux * GRAVITY * (atm.densityKgM3 / rhoMix) * dzM;
     const keDissipation = 0.5 * relVelSq * dAirFlux;
-    tempK = Math.max(50.0, (mixedEnthalpy - expansionWork + keDissipation) / (nextTotalFlux * nextCpMix));
+    let nextTempK = Math.max(
+      140.0,
+      (mixedEnthalpy - expansionWork + keDissipation) / (nextTotalFlux * nextCpBase)
+    );
+
+    // 2b. FPLUME Water Phase Equilibrium & Latent Heat Release (Folch et al. 2016; Mastin 2007)
+    //     Only triggers once plume cools below ~373 K so hot gas-thrust core stays pure vapor
+    const nextZKm = zKm + dzM / 1000.0;
+    const nextAtm = sampleTropicalAtmosphere(nextZKm, surfaceRhPct);
+
+    if (moistEnabled && nextTempK < 373.15 && nextDryAirFlux > 1.0) {
+      const totalWaterFlux = nextVaporFlux + nextLiquidFlux + nextIceFlux;
+      // 3 damped saturation-adjustment iterations for exact self-consistent (T, M_v, M_l, M_i)
+      for (let it = 0; it < 3; it++) {
+        const esPa = computeSaturationVaporPressurePa(nextTempK);
+        // Saturation vapor mass flux supported by dry air at (nextTempK, P_a)
+        const maxSatVapor =
+          esPa < nextAtm.pressurePa * 0.92
+            ? (nextDryAirFlux * EPSILON_MOIST * esPa) / Math.max(50.0, nextAtm.pressurePa - esPa)
+            : totalWaterFlux;
+
+        const targetVapor = Math.min(totalWaterFlux, maxSatVapor);
+        const condensedTotal = Math.max(0, totalWaterFlux - targetVapor);
+
+        // FPLUME mixed-phase partitioning between 273.15 K (0 °C) and 253.15 K (-20 °C)
+        const fracLiq = THREE.MathUtils.clamp((nextTempK - 253.15) / 20.0, 0, 1);
+        const targetLiq = condensedTotal * fracLiq;
+        const targetIce = condensedTotal * (1.0 - fracLiq);
+
+        const dLiq = targetLiq - nextLiquidFlux;
+        const dIce = targetIce - nextIceFlux;
+        const dVap = targetVapor - nextVaporFlux;
+
+        // Latent heat released (>0 on condensation/freezing, <0 on evaporation/melting):
+        // Vapor -> Liquid releases L_v; Vapor -> Ice releases L_s; Liquid -> Ice releases L_f
+        const latentReleaseW =
+          -(dVap * LATENT_HEAT_VAPOR) + dIce * LATENT_HEAT_FUSION;
+
+        const iterCp =
+          (solidFlux * CP_SILICATE_ASH +
+            nextDryAirFlux * CP_DRY_AIR +
+            targetVapor * CP_WATER_VAPOR +
+            targetLiq * CP_LIQUID_WATER +
+            targetIce * CP_ICE) /
+          nextTotalFlux;
+
+        // Damped update prevents oscillation near saturation boundary
+        const dTemp = latentReleaseW / (nextTotalFlux * iterCp);
+        const damp = it === 0 ? 0.65 : 0.5;
+        const appliedDTemp = THREE.MathUtils.clamp(dTemp * damp, -25.0, 25.0);
+        nextTempK = Math.max(150.0, nextTempK + appliedDTemp);
+
+        nextVaporFlux += dVap * damp;
+        nextLiquidFlux += dLiq * damp;
+        nextIceFlux += dIce * damp;
+
+        // Guard exact water conservation
+        const wSum = nextVaporFlux + nextLiquidFlux + nextIceFlux;
+        if (wSum > 0) {
+          const wScale = totalWaterFlux / wSum;
+          nextVaporFlux *= wScale;
+          nextLiquidFlux *= wScale;
+          nextIceFlux *= wScale;
+        }
+        if (Math.abs(appliedDTemp) < 0.05) break;
+      }
+    }
 
     // 3. Vertical & horizontal momentum conservation along arc length ds (including entrained WRF vertical wind wy)
     const buoyantForcePerM = Math.PI * r * r * GRAVITY * (atm.densityKgM3 - rhoMix);
@@ -232,32 +386,43 @@ export function solveHotGasPlume(
     const uzNext = (totalFlux * uz + wz * dAirFlux) / nextTotalFlux;
 
     // Advance state
-    airFlux += dAirFlux;
-    zKm += dzM / 1000.0;
+    dryAirFlux = nextDryAirFlux;
+    vaporFlux = nextVaporFlux;
+    liquidFlux = nextLiquidFlux;
+    iceFlux = nextIceFlux;
+    tempK = nextTempK;
+    zKm = nextZKm;
     offsetXKm += dxM / 1000.0;
     offsetZKm += dzHorizM / 1000.0;
 
     if (wNext <= 1.5) {
       w = 0;
-      const apexAtm = sampleTropicalAtmosphere(zKm);
-      const apexGasFlux = vaporFlux + airFlux;
-      const apexGasFrac = apexGasFlux / nextTotalFlux;
-      const apexRGas = (vaporFlux * R_WATER_VAPOR + airFlux * R_DRY_AIR) / Math.max(1e-6, apexGasFlux);
-      const apexRhoMix =
-        1.0 /
-        ((1.0 - apexGasFrac) / RHO_SOLID_MAGMA +
-          (apexGasFrac * apexRGas * tempK) / apexAtm.pressurePa);
+      const apexRhoMix = computeMoistMixtureDensity(
+        solidFlux,
+        dryAirFlux,
+        vaporFlux,
+        liquidFlux,
+        iceFlux,
+        tempK,
+        nextAtm.pressurePa
+      );
+      const apexLiqGKg = (liquidFlux / nextTotalFlux) * 1000.0;
+      const apexIceGKg = (iceFlux / nextTotalFlux) * 1000.0;
+      if (apexLiqGKg > peakLiquidWaterGKg) peakLiquidWaterGKg = apexLiqGKg;
+      if (apexIceGKg > peakIceWaterGKg) peakIceWaterGKg = apexIceGKg;
       nodes.push({
         zKmASL: zKm,
         radiusKm: r / 1000.0,
         velMs: 0,
         tempK,
-        ambientTempK: apexAtm.tempK,
+        ambientTempK: nextAtm.tempK,
         rhoMixKgM3: apexRhoMix,
-        rhoAirKgM3: apexAtm.densityKgM3,
-        buoyancyAccelMs2: (GRAVITY * (apexAtm.densityKgM3 - apexRhoMix)) / apexRhoMix,
+        rhoAirKgM3: nextAtm.densityKgM3,
+        buoyancyAccelMs2: (GRAVITY * (nextAtm.densityKgM3 - apexRhoMix)) / apexRhoMix,
         centerOffsetXKm: offsetXKm,
         centerOffsetZKm: offsetZKm,
+        liquidWaterGKg: apexLiqGKg,
+        iceWaterGKg: apexIceGKg,
       });
       break;
     }
@@ -268,14 +433,15 @@ export function solveHotGasPlume(
     uMag = Math.sqrt(ux * ux + uz * uz + w * w);
 
     // Recompute plume radius from mass continuity along bent axis: M_next = pi * r^2 * rho_next * U
-    const nextAtm = sampleTropicalAtmosphere(zKm);
-    const nextGasFlux = vaporFlux + airFlux;
-    const nextGasFrac = nextGasFlux / nextTotalFlux;
-    const nextRGas = (vaporFlux * R_WATER_VAPOR + airFlux * R_DRY_AIR) / Math.max(1e-6, nextGasFlux);
-    const nextRhoMix =
-      1.0 /
-      ((1.0 - nextGasFrac) / RHO_SOLID_MAGMA +
-        (nextGasFrac * nextRGas * tempK) / nextAtm.pressurePa);
+    const nextRhoMix = computeMoistMixtureDensity(
+      solidFlux,
+      dryAirFlux,
+      vaporFlux,
+      liquidFlux,
+      iceFlux,
+      tempK,
+      nextAtm.pressurePa
+    );
     r = Math.sqrt(nextTotalFlux / (Math.PI * nextRhoMix * Math.max(1.0, uMag)));
   }
 
@@ -296,13 +462,11 @@ export function solveHotGasPlume(
     }
   }
 
-  // Costa et al. (2013) / Sparks et al. (1997) gravity-current umbrella spreading:
-  //   R(t) = (3 * lambda * N * Q / (2 * pi))^(1/3) * t^(2/3)
-  //   u_r(r) = (2/3) * (3 * lambda * N * Q / (2 * pi))^(1/2) * r^(-1/2)  [m/s]
-  const lnbAtm = sampleTropicalAtmosphere(lnbKmASL);
-  const lambdaUmbrella = 0.2; // Empirical gravity-current Froude constant (Costa et al. 2013)
+  // Costa et al. (2013) / Sparks et al. (1997) gravity-current umbrella spreading
+  const lnbAtm = sampleTropicalAtmosphere(lnbKmASL, surfaceRhPct);
+  const lambdaUmbrella = 0.2;
   const kUmb = (3.0 * lambdaUmbrella * lnbAtm.bruntVaisalaN * Math.max(1e5, lnbVolFluxM3S)) / (2.0 * Math.PI);
-  const umbrellaCoeffM32S = (2.0 / 3.0) * Math.sqrt(kUmb); // m^(3/2) / s
+  const umbrellaCoeffM32S = (2.0 / 3.0) * Math.sqrt(kUmb);
 
   const lnbRadiusKm = Math.max(0.25, lnbRadiusM / 1000.0);
   const vUmbEdgeMs = THREE.MathUtils.clamp(
@@ -312,9 +476,14 @@ export function solveHotGasPlume(
   );
   const umbrellaVelocityKmMin = vUmbEdgeMs * 0.06;
 
-  // Characteristic umbrella spreading radius after ~15 min gravity-current intrusion
   const charRadiusKm = (Math.cbrt(kUmb) * Math.pow(900.0, 2.0 / 3.0)) / 1000.0;
   const umbrellaRadiusKm = THREE.MathUtils.clamp(charRadiusKm, 2.5, 34.0);
+
+  // FPLUME moisture-driven wet-aggregation availability (Costa et al. 2010 / Folch et al. 2016):
+  // Liquid water coatings (strongest) + mixed-phase ice crystals promote ash aggregation
+  const fplumeWetAggFactor = moistEnabled
+    ? THREE.MathUtils.clamp((peakLiquidWaterGKg * 0.55 + peakIceWaterGKg * 0.18) / 2.2, 0.08, 1.0)
+    : 1.0;
 
   return {
     ventElevKmASL,
@@ -327,6 +496,10 @@ export function solveHotGasPlume(
     umbrellaCoeffM32S,
     umbrellaVelocityKmMin,
     umbrellaRadiusKm,
+    condensationLevelKmASL,
+    peakLiquidWaterGKg,
+    peakIceWaterGKg,
+    fplumeWetAggFactor,
     nodes,
   };
 }
@@ -351,6 +524,8 @@ export function samplePlumeNodeAtAltitude(
       buoyancyAccelMs2: 1.0,
       centerOffsetXKm: 0,
       centerOffsetZKm: 0,
+      liquidWaterGKg: 0,
+      iceWaterGKg: 0,
     };
   }
   if (zKmASL <= nodes[0].zKmASL) return nodes[0];
@@ -373,6 +548,8 @@ export function samplePlumeNodeAtAltitude(
         buoyancyAccelMs2: a.buoyancyAccelMs2 + (b.buoyancyAccelMs2 - a.buoyancyAccelMs2) * f,
         centerOffsetXKm: a.centerOffsetXKm + (b.centerOffsetXKm - a.centerOffsetXKm) * f,
         centerOffsetZKm: a.centerOffsetZKm + (b.centerOffsetZKm - a.centerOffsetZKm) * f,
+        liquidWaterGKg: a.liquidWaterGKg + (b.liquidWaterGKg - a.liquidWaterGKg) * f,
+        iceWaterGKg: a.iceWaterGKg + (b.iceWaterGKg - a.iceWaterGKg) * f,
       };
     }
   }

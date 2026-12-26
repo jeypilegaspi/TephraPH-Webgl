@@ -22,6 +22,8 @@ export interface TimeSeriesKeyframe {
   magmaTempC?: number;
   gasMassFractionPct?: number;
   wetAggregationPct?: number;
+  ambientRelHumidityPct?: number;
+  precipitationRateMmHr?: number;
   /** Time-variable partial column-collapse PDC mass fraction (0..100% or 0..1) */
   pdcCollapseFractionPct?: number;
   /** Time-variable Voellmy-Salm PDC basal friction coefficient mu (0.05..0.25) */
@@ -362,6 +364,22 @@ export function evaluateSimulationState(
     baseParams.wetAggregationPct,
     interpMode
   );
+  const rhPct = evaluateScalarTrack(
+    tMin,
+    kfs,
+    (k) => k.ambientRelHumidityPct,
+    () => undefined,
+    baseParams.ambientRelHumidityPct,
+    interpMode
+  );
+  const precipMmHr = evaluateScalarTrack(
+    tMin,
+    kfs,
+    (k) => k.precipitationRateMmHr,
+    () => undefined,
+    baseParams.precipitationRateMmHr,
+    interpMode
+  );
   const pdcPct = evaluateScalarTrack(
     tMin,
     kfs,
@@ -405,6 +423,11 @@ export function evaluateSimulationState(
     pdcBasalFriction: clamp(pdcMu.value, 0.05, 0.25),
     wrfWindMode: baseParams.wrfWindMode,
     wrfPblStability: baseParams.wrfPblStability,
+    ambientRelHumidityPct: clamp(rhPct.value, 0, 100),
+    fplumeMoistThermodynamics: baseParams.fplumeMoistThermodynamics,
+    dryDepositionEnabled: baseParams.dryDepositionEnabled,
+    wetDepositionEnabled: baseParams.wetDepositionEnabled,
+    precipitationRateMmHr: clamp(precipMmHr.value, 0, 100),
   };
 
   const rates: ParameterRates = {
@@ -608,6 +631,8 @@ function parseJsonTimeSeries(text: string, fileName: string): LoadedTimeSeries {
       magmaTempC: readNum(row, ['magma_temp_c', 'magmaTempC', 'temp_c']),
       gasMassFractionPct: readNum(row, ['gas_wt_pct', 'gasMassFractionPct', 'gas_pct']),
       wetAggregationPct: readNum(row, ['wet_agg_pct', 'wetAggregationPct', 'aggregation_pct']),
+      ambientRelHumidityPct: readNum(row, ['rh_pct', 'ambientRelHumidityPct', 'humidity_pct', 'rel_humidity']),
+      precipitationRateMmHr: readNum(row, ['precip_mm_hr', 'precipitationRateMmHr', 'rain_mm_hr', 'rainfall']),
       pdcCollapseFractionPct: readNum(row, [
         'pdc_pct',
         'pdc_collapse_pct',
@@ -695,6 +720,8 @@ function parseTableTimeSeries(text: string, fileName: string): LoadedTimeSeries 
   const idxTemp = findValCol(['magma_temp', 'temp_c']);
   const idxGas = findValCol(['gas_wt', 'gas_pct', 'gas_fraction']);
   const idxAgg = findValCol(['wet_agg', 'aggregation']);
+  const idxRh = findValCol(['rh_pct', 'humidity_pct', 'rel_humidity', 'humidity']);
+  const idxPrecip = findValCol(['precip_mm_hr', 'rain_mm_hr', 'precip', 'rainfall']);
   const idxPdcPct = findValCol(['pdc_collapse', 'pdc_pct', 'pdc_frac', 'pdc']);
   const idxPdcMu = findValCol(['pdc_mu', 'pdc_friction', 'basal_friction']);
 
@@ -737,6 +764,8 @@ function parseTableTimeSeries(text: string, fileName: string): LoadedTimeSeries 
       magmaTempC: getOptNum(cols, idxTemp),
       gasMassFractionPct: getOptNum(cols, idxGas),
       wetAggregationPct: getOptNum(cols, idxAgg),
+      ambientRelHumidityPct: getOptNum(cols, idxRh),
+      precipitationRateMmHr: getOptNum(cols, idxPrecip),
       pdcCollapseFractionPct: getOptNum(cols, idxPdcPct),
       pdcBasalFriction: getOptNum(cols, idxPdcMu),
       dColumnHeightKmPerMin: getOptNum(cols, idxRateH),

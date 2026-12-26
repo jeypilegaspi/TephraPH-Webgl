@@ -31,6 +31,14 @@
             <span>Est. Thickness</span>
             <strong id="inspect-thick">0.0 mm</strong>
           </div>
+          <div class="inspector-row hidden" id="inspect-dry-row">
+            <span>Dry Deposition</span>
+            <strong id="inspect-dry">0.00 kg/m²</strong>
+          </div>
+          <div class="inspector-row hidden" id="inspect-wet-row">
+            <span>Wet Rainout</span>
+            <strong id="inspect-wet">0.00 kg/m²</strong>
+          </div>
           <div class="inspector-row hidden" id="inspect-airfall-row">
             <span>ADS Airfall Load</span>
             <strong id="inspect-airfall">0.00 kg/m²</strong>
@@ -186,15 +194,20 @@
           </section>
 
           <section class="control-group">
-            <h3>Eruption Source &amp; Hot-Gas Physics</h3>
+            <h3>Eruption Source &amp; FPLUME Physics</h3>
             <label class="toggle-row">
               <input type="checkbox" id="toggle-coupled-buoyancy" checked />
-              <span>Coupled Hot-Gas Buoyancy (MTT/Woods)</span>
+              <span>Coupled Hot-Gas Buoyancy (MTT/FPLUME)</span>
+            </label>
+            <label class="toggle-row" title="FALL3D/FPLUME moist plume thermodynamics: entrains ambient water vapor and releases latent heat of condensation &amp; freezing (boosting plume height in humid tropical air). Uncheck for dry-air Woods mode.">
+              <input type="checkbox" id="toggle-fplume-moist" checked />
+              <span>Moist Plume Latent Heat (FPLUME)</span>
             </label>
             <div class="physics-telemetry" id="physics-telemetry">
               <div><span>Plume Top / LNB</span><strong id="phys-lnb">—</strong></div>
               <div><span>Vent Air ρₐ</span><strong id="phys-rho">—</strong></div>
               <div><span>Mass Conserved</span><strong id="phys-mass">—</strong></div>
+              <div><span>LCL / Condensed H₂O</span><strong id="phys-lcl">—</strong></div>
             </div>
             <label class="slider-row">
               <span>Column Height (Override) <strong id="val-column-height">13.5 km</strong></span>
@@ -219,6 +232,10 @@
             <label class="slider-row">
               <span>Wet Ash Aggregation <strong id="val-wet-agg">20%</strong></span>
               <input type="range" id="param-wet-agg" min="0" max="100" step="5" value="20" />
+            </label>
+            <label class="slider-row" title="Ambient tropical surface relative humidity (0% = dry air, 75–92% = humid Philippine atmosphere). Controls moist air density, FPLUME vapor entrainment, condensation latent heat, and wet aggregation.">
+              <span>Ambient Humidity (RH) <strong id="val-rh">78%</strong></span>
+              <input type="range" id="param-rh" min="0" max="100" step="2" value="78" />
             </label>
           </section>
 
@@ -285,10 +302,32 @@
               <div><span>Friction Vel (u*)</span><strong id="wrf-ustar">0.45 m/s</strong></div>
             </div>
             <div class="physics-telemetry" id="ads-telemetry">
-              <div><span>ADS Solver</span><strong>Suzuki + Tephra2</strong></div>
-              <div><span>Peak ADS Airfall</span><strong id="ads-peak">0.0 kg/m²</strong></div>
+              <div><span>ADS Solver</span><strong>Suzuki + FALL3D</strong></div>
+              <div><span>Dry / Wet Peak</span><strong id="ads-peak">0.0 / 0.0 kg/m²</strong></div>
+              <div><span>Dry / Wet Mass</span><strong id="ads-dry-wet">0.0 / 0.0 Mt</strong></div>
               <div><span>Airborne Sheets</span><strong id="ads-packets">0</strong></div>
             </div>
+            <label class="toggle-row" title="FALL3D Dry Deposition: Ganser 3-regime gravitational settling + Zhang/Wesely boundary-layer dry deposition velocity.">
+              <input type="checkbox" id="toggle-dry-dep" checked />
+              <span>Dry Deposition (Gravitational + PBL v_d)</span>
+            </label>
+            <label class="toggle-row" title="FALL3D Wet Deposition: Below-cloud &amp; in-cloud precipitation scavenging Lambda = A * P^B (A = 8.4e-5, B = 0.79).">
+              <input type="checkbox" id="toggle-wet-dep" checked />
+              <span>Wet Deposition (FALL3D Rainout Λ=APᴮ)</span>
+            </label>
+            <label class="slider-row" title="Tropical rainfall rate (mm/h) driving FALL3D wet scavenging washout (0 = dry weather, 5 = light rain, 32 = Typhoon Yunya heavy rain).">
+              <span>Precipitation Rate <strong id="val-precip">2.0 mm/h</strong></span>
+              <input type="range" id="param-precip" min="0" max="80" step="0.5" value="2.0" />
+            </label>
+            <label class="slider-row">
+              <span>Deposit Map Layer</span>
+              <select id="param-deposit-layer" class="unit-select" aria-label="Deposit visualization layer">
+                <option value="total" selected>Total (Dry + Wet + PDC)</option>
+                <option value="dry">Dry Deposition Only</option>
+                <option value="wet">Wet Rainout Only</option>
+                <option value="pdc">PDC Ignimbrite Only</option>
+              </select>
+            </label>
             <label class="slider-row">
               <span>Jet Wind Speed (15 km) <strong id="val-wind-speed">16 m/s</strong></span>
               <input type="range" id="param-wind-speed" min="0" max="45" step="1" value="16" />

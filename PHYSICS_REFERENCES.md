@@ -4,11 +4,11 @@ This document summarizes every physical equation implemented in **TephraPH WebGL
 
 ---
 
-## 1. Philippine Tropical Standard Atmosphere (`src/atmosphere.ts`)
-- **Hydrostatic Temperature, Pressure & Density Profiles** ($T_a(z), P_a(z), \rho_a(z)$):
+## 1. Philippine Tropical Moist/Dry Standard Atmosphere (`src/atmosphere.ts`)
+- **Hydrostatic Temperature, Pressure, Humidity & Moist Air Density Profiles** ($T_a(z), P_a(z), RH(z), q_a(z), \rho_a(z)$):
   - Sea-level tropical base ($T_0 = 300.15\text{ K}$, $P_0 = 101325\text{ Pa}$), tropospheric lapse rate $\Gamma = -6.5\text{ K/km}$ up to the tropical cold-point tropopause ($16.5\text{–}18.0\text{ km}$ ASL, $T_{\text{tp}} \approx 192.9\text{ K}$), and stratospheric thermal inversion ($+2.2\text{ K/km}$) acting as a physical buoyancy cap.
-  - Ideal Gas Law: $\rho_a(z) = P_a(z) / (R_d T_a(z))$, $R_d = 287.05\text{ J/(kg}\cdot\text{K)}$.
-  - Brunt–Väisälä stratification frequency: $N(z) = \sqrt{\frac{g}{T_a}\left(\frac{dT_a}{dz} + \frac{g}{c_p}\right)}$.
+  - **Moist Air Thermodynamics**: Tetens–Bolton (1980) / Murray saturation vapor pressure $e_s(T)$ with smooth mixed-phase liquid/ice blend across $253.15\text{–}273.15\text{ K}$, specific humidity $q_a = \varepsilon e_a / [P_a - (1-\varepsilon)e_a]$ ($\varepsilon = R_d / R_v = 0.622$), virtual temperature $T_v = T_a(1 + 0.608\, q_a)$, moist air density $\rho_a(z) = P_a(z) / (R_d T_v(z))$, and moist specific heat $c_{p,a} = (1-q_a)c_{p,d} + q_a c_{p,v}$. Setting $RH = 0\%$ reproduces the dry atmosphere identically.
+  - Brunt–Väisälä stratification frequency: $N(z) = \sqrt{\frac{g}{T_v}\left(\frac{dT_a}{dz} + \frac{g}{c_{p,a}}\right)}$.
   - **References**:
     - NOAA, NASA & U.S. Air Force (1976). *U.S. Standard Atmosphere, 1976*. NOAA-S/T 76-1562.
     - Fueglistaler, S., Dessler, A. E., Dunkerton, T. J., Folkins, I., Fu, Q., & Mote, P. W. (2009). *Tropical tropopause layer*. Reviews of Geophysics, 47(1), RG1004.
@@ -40,14 +40,16 @@ This document summarizes every physical equation implemented in **TephraPH WebGL
 
 ---
 
-## 2. 1D Bent-Over Hot-Gas Buoyant Plume & Column Collapse Solver (`src/plumeSolver.ts`)
-Integrates conservation of mass, 3D momentum, and steady-flow thermal energy along the bent plume centerline arc length $ds$ from true vent elevation (`km ASL`) upward (with adaptive spatial stepping $\Delta s = \text{clamp}(0.35 r, 5, 45)\text{ m}$):
+## 2. 1D Bent-Over Moist Hot-Gas Plume Solver — FPLUME / Plumeria / Woods (`src/plumeSolver.ts`)
+Integrates conservation of mass, 3D momentum, multiphase water (vapor, liquid droplets, ice crystals), and steady-flow thermal energy along the bent plume centerline arc length $ds$ from true vent elevation (`km ASL`) upward (with adaptive spatial stepping $\Delta s = \text{clamp}(0.35 r, 5, 45)\text{ m}$):
 - **Decompressed Vent Exit Velocity & Radius**:
   $$c_s = \sqrt{n_0 R_v T_0 \gamma_{\text{eff}}}, \qquad u_0 = \text{clamp}(1.45\, c_s,\ 65,\ 275)\text{ m/s}, \qquad r_0 = \sqrt{\frac{\text{MER}}{\pi \rho_{\text{mix},0} u_0}}$$
-- **Air Entrainment** (radial + cross-wind bent-over entrainment along $ds$, $\alpha = 0.09$, $\beta = 0.50$):
-  $$\frac{dM_{\text{air}}}{ds} = 2\pi r \rho_a \left(\alpha |U - W_\parallel| + \beta W_\perp\right)$$
-- **Ideal-Gas Bulk Mixture Density** (silicate pyroclasts + magmatic $\text{H}_2\text{O}$ vapor + entrained dry air at hydrostatic barometric pressure $P_a(z)$):
-  $$\frac{1}{\rho_{\text{mix}}} = \frac{1 - n_g}{\rho_s} + \frac{n_g R_{\text{gas}} T_m(z)}{P_a(z)}$$
+- **Moist Air Entrainment** (radial + cross-wind bent-over entrainment along $ds$, $\alpha = 0.09$, $\beta = 0.50$):
+  $$\frac{dM_{\text{air}}}{ds} = 2\pi r \rho_a(z, RH) \left(\alpha |U - W_\parallel| + \beta W_\perp\right), \qquad dM_{\text{dry}} = (1 - q_a) dM_{\text{air}}, \qquad dM_{v,\text{amb}} = q_a dM_{\text{air}}$$
+- **FPLUME Multiphase Water Equilibrium & Latent Heat Release**:
+  - When the rising plume cools below saturation, excess water vapor condenses into liquid ($T \ge 273.15\text{ K}$), mixed-phase liquid+ice ($253.15 < T < 273.15\text{ K}$), or ice ($T \le 253.15\text{ K}$), releasing latent heat of condensation ($L_v = 2.501\text{ MJ/kg}$) and fusion ($L_f = 0.334\text{ MJ/kg}$) to boost buoyancy in humid tropical air, and computing the column condensation level (LCL) and liquid/ice mass fractions driving wet aggregation.
+- **Multiphase Ideal-Gas Bulk Mixture Density** (silicate pyroclasts + liquid water + ice + magmatic/entrained $\text{H}_2\text{O}$ vapor + entrained dry air at $P_a(z)$):
+  $$\frac{1}{\rho_{\text{mix}}} = \frac{n_s}{\rho_s} + \frac{n_l}{\rho_w} + \frac{n_i}{\rho_{\text{ice}}} + \frac{n_g R_{\text{gas}} T_m(z)}{P_a(z)}$$
 - **Vertical & Horizontal Momentum Balance**:
   $$\frac{d(M w)}{ds} = \pi r^2 g \big(\rho_a(z) - \rho_{\text{mix}}(z)\big), \qquad \frac{d(M \mathbf{u}_h)}{ds} = \mathbf{W}_h \frac{dM_{\text{air}}}{ds}$$
 - **Exact Steady-Flow Thermal Energy Balance** (ambient mixing, hydrostatic barometric expansion work $v\,dP = -(\rho_a/\rho_m)g\,dz$, and shear kinetic-energy dissipation):
@@ -63,6 +65,8 @@ Integrates conservation of mass, 3D momentum, and steady-flow thermal energy alo
   - Mastin, L. G. (2007). *A user-friendly one-dimensional model for wet volcanic plumes (Plumeria)*. Geochemistry, Geophysics, Geosystems, 8(3), Q03014.
   - Mastin, L. G., et al. (2009). *A multidisciplinary effort to assign realistic source parameters to models of volcanic ash-cloud transport and dispersion during eruptions*. Journal of Volcanology and Geothermal Research, 186(1–2), 10–21.
   - Woodhouse, M. J., Hogg, A. J., Phillips, J. C., & Sparks, R. S. J. (2013). *Interaction between volcanic plumes and wind during the 2010 Eyjafjallajökull eruption, Iceland*. Journal of Geophysical Research: Solid Earth, 118(1), 92–109.
+  - Folch, A., Costa, A., & Macedonio, G. (2016). *FPLUME-1.0: An integral volcanic plume model accounting for ash aggregation*. Geoscientific Model Development, 9(1), 431–450.
+  - Folch, A., Mingari, L., Gutierrez, N., Hanzich, M., Macedonio, G., & Costa, A. (2020). *FALL3D-8.0: A computational model for atmospheric transport and deposition of particles, aerosols and radionuclides — Part 1: Model physics and numerics*. Geoscientific Model Development, 13(3), 1431–1458.
 
 ---
 
@@ -109,7 +113,10 @@ $$\frac{\partial C_j}{\partial t} + u_x(y, t)\frac{\partial C_j}{\partial x} + u
   - $C^1$-continuous **atmospheric power-law regime** ($t \ge \text{FTT}$, medial/distal fine ash): $\frac{d\sigma^2}{dt} = 4 C_{\text{diff}}\, t^{3/2}$ with $C_{\text{diff}} = K_h / \text{FTT}^{3/2}$ ($\sigma^2 \sim \frac{8}{5} C_{\text{diff}} t^{5/2}$).
 - **Topography-Aware Separable `erf()` Cell Integration & Exact Mass Conservation**:
   - Each descending ADS tephra sheet intersects every 500 m DEM grid cell at its exact true elevation $h_{\text{DEM}}(x,z)$ using the exact 2D analytical cell integral $P_x(gx)\cdot P_z(gz)$ via $\operatorname{erf}(\cdot)$, guaranteeing alias-free, machine-precision mass conservation even when $\sigma < \Delta x$ near the summit vent ($dM_{\text{solid}} = \text{MER}\cdot I(t)\cdot(1 - n_{g0})\,\Delta t$; estimated tephra-fall thickness assumes $\rho_{\text{dep}} = 1000\text{ kg/m}^3$, i.e. $1\text{ kg/m}^2 = 1\text{ mm}$).
-- **Wet / Electrostatic Fine-Ash Aggregation** ($\Phi \ge 2.5$ binding into porous accretionary lapilli, $d_{\text{agg}} \approx 0.55\text{ mm}$, $\rho_{\text{agg}} \approx 650\text{ kg/m}^3$ upon exiting the humid umbrella):
+- **FALL3D-8.0 Dry & Wet Deposition Pathways (`dryDepositGrid`, `wetDepositGrid`)**:
+  - **Dry Deposition**: Combines 3-regime Ganser (1993) + Cunningham gravitational sedimentation with FALL3D boundary-layer turbulent dry deposition velocity $v_d = (R_a + R_b + R_a R_b v_s)^{-1}$ for fine ash ($d \le 200\,\mu\text{m}$) over rough terrain (Zhang et al. 2001; Folch et al. 2020 Eq. 20).
+  - **Wet Deposition (Rainout / Washout Scavenging)**: Below the tropical rain-cloud ceiling ($z \le \min(14\text{ km}, z_{\text{LNB}})$), precipitation rate $P$ ($\text{mm/h}$) scavenges airborne fine/medium ash at first-order rate $\Lambda(d, P) = A_{\text{wet}}\, P^{B_{\text{wet}}}\, E_{\text{scav}}(d)$ with FALL3D-8.0 defaults $A_{\text{wet}} = 8.4\times 10^{-5}\text{ s}^{-1}$ and $B_{\text{wet}} = 0.79$ (Folch et al. 2020 Eq. 22–24; Jung & Shao 2006), washing scavenged mass onto `wetDepositGrid` with strict mass conservation.
+- **Wet / Electrostatic Fine-Ash Aggregation** ($\Phi \ge 2.5$ binding into porous accretionary lapilli, $d_{\text{agg}} \approx 0.55\text{ mm}$, $\rho_{\text{agg}} \approx 650\text{ kg/m}^3$ upon exiting the humid umbrella, modulated by FPLUME condensed liquid/ice availability):
   - **References**:
     - Suzuki, T. (1983). *A theoretical model for dispersion of tephra*. In *Arc Volcanism: Physics and Tectonics*, 95–113. Terra Scientific Publishing.
     - Armienti, P., Macedonio, G., & Pareschi, M. T. (1988). *A numerical model for simulation of tephra transport and deposition: Applications to May 18, 1980, Mount St. Helens eruption*. Journal of Geophysical Research: Solid Earth, 93(B6), 6463–6476.

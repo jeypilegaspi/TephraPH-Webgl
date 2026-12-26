@@ -4,6 +4,7 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import {
   DEFAULT_ERUPTION_MINUTES,
   DEFAULT_SIM_MINUTES,
+  DepositLayerMode,
   DisplayOptions,
   EffectiveSimState,
   SimulationDurationConfig,
@@ -178,6 +179,7 @@ function main(): void {
     renderDistanceKm: DEFAULT_RENDER_DISTANCE_KM,
   };
   let renderDistanceKm = DEFAULT_RENDER_DISTANCE_KM;
+  let depositLayerMode: DepositLayerMode = 'total';
   let isRulerClampMode = false;
 
   let isPlaying = false;
@@ -221,12 +223,14 @@ function main(): void {
   const elRateWs = document.getElementById('rate-ws')!;
   const elRateWd = document.getElementById('rate-wd')!;
 
-  // Buoyancy, PDC, WRF & ADS telemetry DOM
+  // Buoyancy, FPLUME, PDC, WRF & ADS telemetry DOM
   const toggleCoupledBuoyancy = document.getElementById('toggle-coupled-buoyancy') as HTMLInputElement;
+  const toggleFplumeMoist = document.getElementById('toggle-fplume-moist') as HTMLInputElement;
   const elPhysicsTelemetry = document.getElementById('physics-telemetry')!;
   const elPhysLnb = document.getElementById('phys-lnb')!;
   const elPhysRho = document.getElementById('phys-rho')!;
   const elPhysMass = document.getElementById('phys-mass')!;
+  const elPhysLcl = document.getElementById('phys-lcl')!;
 
   const togglePdcEngine = document.getElementById('toggle-pdc-engine') as HTMLInputElement;
   const elPdcRunout = document.getElementById('pdc-runout')!;
@@ -246,7 +250,11 @@ function main(): void {
   const elWrfUstar = document.getElementById('wrf-ustar')!;
 
   const elAdsPeak = document.getElementById('ads-peak')!;
+  const elAdsDryWet = document.getElementById('ads-dry-wet')!;
   const elAdsPackets = document.getElementById('ads-packets')!;
+  const toggleDryDep = document.getElementById('toggle-dry-dep') as HTMLInputElement;
+  const toggleWetDep = document.getElementById('toggle-wet-dep') as HTMLInputElement;
+  const selectDepositLayer = document.getElementById('param-deposit-layer') as HTMLSelectElement;
 
   // Render Distance & Camera HUD DOM
   const inputRenderDist = document.getElementById('param-render-dist') as HTMLInputElement;
@@ -264,6 +272,10 @@ function main(): void {
   const elInspectElev = document.getElementById('inspect-elev')!;
   const elInspectLoad = document.getElementById('inspect-load')!;
   const elInspectThick = document.getElementById('inspect-thick')!;
+  const elInspectDryRow = document.getElementById('inspect-dry-row')!;
+  const elInspectDry = document.getElementById('inspect-dry')!;
+  const elInspectWetRow = document.getElementById('inspect-wet-row')!;
+  const elInspectWet = document.getElementById('inspect-wet')!;
   const elInspectAirfallRow = document.getElementById('inspect-airfall-row')!;
   const elInspectAirfall = document.getElementById('inspect-airfall')!;
   const elInspectPdcRow = document.getElementById('inspect-pdc-row')!;
@@ -357,8 +369,13 @@ function main(): void {
   btnFullMapHud.addEventListener('click', goToFullMapView);
   btnFocusVolcanoHud.addEventListener('click', focusActiveVolcano);
 
-  const getActiveDepositGrid = (): Float32Array =>
-    importedDeposit ? importedDeposit.grid : simulation.depositGrid;
+  const getActiveDepositGrid = (): Float32Array => {
+    if (importedDeposit) return importedDeposit.grid;
+    if (depositLayerMode === 'dry') return simulation.dryDepositGrid;
+    if (depositLayerMode === 'wet') return simulation.wetDepositGrid;
+    if (depositLayerMode === 'pdc') return simulation.pdcEngine.pdcDepositGrid;
+    return simulation.depositGrid;
+  };
 
   const refreshDepositVisuals = (rebuildContours = true): void => {
     const grid = getActiveDepositGrid();
@@ -581,6 +598,39 @@ function main(): void {
       baseParams.wetAggregationPct = v;
     }
   );
+  const rangeRh = bindRange(
+    'param-rh',
+    'val-rh',
+    (v) => `${Math.round(v)}%${v < 1 ? ' (Dry)' : ''}`,
+    (v) => {
+      baseParams.ambientRelHumidityPct = v;
+      if (!isPlaying) simulation.refreshPlumePreview(resolveStateAt);
+    }
+  );
+  toggleFplumeMoist.addEventListener('change', () => {
+    baseParams.fplumeMoistThermodynamics = toggleFplumeMoist.checked;
+    if (!isPlaying) simulation.refreshPlumePreview(resolveStateAt);
+  });
+  const rangePrecip = bindRange(
+    'param-precip',
+    'val-precip',
+    (v) => `${v.toFixed(1)} mm/h`,
+    (v) => {
+      baseParams.precipitationRateMmHr = v;
+    }
+  );
+  toggleDryDep.addEventListener('change', () => {
+    baseParams.dryDepositionEnabled = toggleDryDep.checked;
+  });
+  toggleWetDep.addEventListener('change', () => {
+    baseParams.wetDepositionEnabled = toggleWetDep.checked;
+  });
+  selectDepositLayer.addEventListener('change', () => {
+    depositLayerMode = selectDepositLayer.value as DepositLayerMode;
+    if (!importedDeposit) {
+      refreshDepositVisuals(true);
+    }
+  });
   const rangePdcFrac = bindRange(
     'param-pdc-frac',
     'val-pdc-frac',
@@ -795,6 +845,8 @@ function main(): void {
     rangeGasPct.displayOnly(baseParams.gasMassFractionPct);
     rangePhi.displayOnly(baseParams.meanPhi);
     rangeWetAgg.displayOnly(baseParams.wetAggregationPct);
+    rangeRh.displayOnly(baseParams.ambientRelHumidityPct);
+    rangePrecip.displayOnly(baseParams.precipitationRateMmHr);
     rangePdcFrac.displayOnly(baseParams.pdcCollapseFractionPct);
     rangePdcMu.displayOnly(baseParams.pdcBasalFriction);
     rangeWindSpeed.displayOnly(baseParams.windSpeedMs);
@@ -1267,6 +1319,12 @@ function main(): void {
     const bearingDeg = ((Math.atan2(dx, -dz) * 180) / Math.PI + 360) % 360;
 
     const depositKgM2 = sampleDepositGrid(getActiveDepositGrid(), xKm, zKm);
+    const dryKgM2 = importedDeposit
+      ? 0
+      : sampleDepositGrid(simulation.dryDepositGrid, xKm, zKm);
+    const wetKgM2 = importedDeposit
+      ? 0
+      : sampleDepositGrid(simulation.wetDepositGrid, xKm, zKm);
     const airfallKgM2 = importedDeposit
       ? 0
       : sampleDepositGrid(simulation.tephraFallGrid, xKm, zKm);
@@ -1282,7 +1340,7 @@ function main(): void {
           : `${thicknessMm.toFixed(2)} mm`;
 
     const hazard =
-      pdcFillM >= 0.5
+      pdcFillM >= 0.5 && depositLayerMode !== 'dry' && depositLayerMode !== 'wet'
         ? { label: `Ignimbrite Fill / Lahar Source (${pdcFillM.toFixed(1)} m)`, cls: 'severe' }
         : classifyAshfallHazard(depositKgM2);
 
@@ -1292,8 +1350,16 @@ function main(): void {
     hoverMarker.scale.setScalar(THREE.MathUtils.clamp(camDist / 75, 0.85, 22));
     hoverRingMat.color.setHex(depositKgM2 >= 10 ? 0xf97316 : 0x38bdf8);
 
+    const layerTag =
+      depositLayerMode === 'dry'
+        ? 'DRY DEP'
+        : depositLayerMode === 'wet'
+          ? 'WET RAINOUT'
+          : depositLayerMode === 'pdc'
+            ? 'PDC LAYER'
+            : 'ADS SIM';
     elInspectCoords.textContent = `${lat.toFixed(4)}° N, ${lon.toFixed(4)}° E`;
-    elInspectSource.textContent = importedDeposit ? 'IMPORTED' : 'ADS SIM';
+    elInspectSource.textContent = importedDeposit ? 'IMPORTED' : layerTag;
     elInspectSource.className = importedDeposit
       ? 'inspector-source imported'
       : 'inspector-source';
@@ -1303,6 +1369,15 @@ function main(): void {
       elevM >= 0 ? `+${Math.round(elevM).toLocaleString()} m ASL` : `${Math.round(elevM).toLocaleString()} m (Sea)`;
     elInspectLoad.textContent = `${depositKgM2.toFixed(2)} kg/m²`;
     elInspectThick.textContent = thicknessText;
+    if (!importedDeposit && (dryKgM2 >= 0.01 || wetKgM2 >= 0.01)) {
+      elInspectDryRow.classList.remove('hidden');
+      elInspectDry.textContent = `${dryKgM2.toFixed(2)} kg/m²`;
+      elInspectWetRow.classList.remove('hidden');
+      elInspectWet.textContent = `${wetKgM2.toFixed(2)} kg/m²`;
+    } else {
+      elInspectDryRow.classList.add('hidden');
+      elInspectWetRow.classList.add('hidden');
+    }
     if (pdcFillM >= 0.02) {
       elInspectAirfallRow.classList.remove('hidden');
       elInspectAirfall.textContent = `${airfallKgM2.toFixed(2)} kg/m²`;
@@ -1404,6 +1479,14 @@ function main(): void {
     rangeGasPct.updateFromValue(preset.params.gasMassFractionPct);
     rangePhi.updateFromValue(preset.params.meanPhi);
     rangeWetAgg.updateFromValue(preset.params.wetAggregationPct);
+    baseParams.fplumeMoistThermodynamics = preset.params.fplumeMoistThermodynamics;
+    toggleFplumeMoist.checked = preset.params.fplumeMoistThermodynamics;
+    rangeRh.updateFromValue(preset.params.ambientRelHumidityPct);
+    baseParams.dryDepositionEnabled = preset.params.dryDepositionEnabled;
+    toggleDryDep.checked = preset.params.dryDepositionEnabled;
+    baseParams.wetDepositionEnabled = preset.params.wetDepositionEnabled;
+    toggleWetDep.checked = preset.params.wetDepositionEnabled;
+    rangePrecip.updateFromValue(preset.params.precipitationRateMmHr);
     baseParams.pdcEngineEnabled = preset.params.pdcEngineEnabled;
     togglePdcEngine.checked = preset.params.pdcEngineEnabled;
     simulation.pdcEngine.points.visible = preset.params.pdcEngineEnabled;
@@ -1626,11 +1709,12 @@ function main(): void {
 
     contourAccum += dtSec;
     if (!importedDeposit && simulation.depositDirty) {
-      terrain.updateIsopachTexture(simulation.depositGrid);
+      const activeGrid = getActiveDepositGrid();
+      terrain.updateIsopachTexture(activeGrid);
       simulation.depositDirty = false;
       if (display.showContours && contourAccum >= 0.3) {
         contours.update(
-          simulation.depositGrid,
+          activeGrid,
           (x, z) => terrain.sampleSurfaceY(x, z),
           terrain.getVentWorldXZ()
         );
@@ -1739,6 +1823,10 @@ function main(): void {
         stats.eruptedMassKg > 0
           ? `${(stats.eruptedMassKg / 1e9).toFixed(1)} Mt (${depPct.toFixed(0)}% dep)`
           : '0.0 Mt';
+      elPhysLcl.textContent =
+        stats.condensationLevelKmASL !== null
+          ? `${stats.condensationLevelKmASL.toFixed(1)} km · ${(stats.peakLiquidWaterGKg + stats.peakIceWaterGKg).toFixed(1)} g/kg`
+          : 'Dry / Unsaturated';
 
       // Dedicated Voellmy-Salm PDC valley-fill & lahar-source telemetry
       const pdcVolKm3 = stats.pdcDepositedMassKg / (IGNIMBRITE_BULK_DENSITY_KGM3 * 1e9);
@@ -1752,11 +1840,11 @@ function main(): void {
           ? `${pdcVolKm3.toFixed(2)} km³`
           : `${(pdcVolKm3 * 1000).toFixed(1)} ×10⁻³ km³`;
 
-      // 4D ADS airfall telemetry
-      elAdsPeak.textContent =
-        stats.adsMaxLoadKgM2 >= 1000
-          ? `${(stats.adsMaxLoadKgM2 / 1000).toFixed(2)} t/m²`
-          : `${stats.adsMaxLoadKgM2.toFixed(1)} kg/m²`;
+      // 4D ADS + FALL3D dry/wet airfall telemetry
+      const fmtLoad = (v: number) =>
+        v >= 1000 ? `${(v / 1000).toFixed(2)}t` : `${v.toFixed(1)}`;
+      elAdsPeak.textContent = `${fmtLoad(stats.dryMaxLoadKgM2)} / ${fmtLoad(stats.wetMaxLoadKgM2)} kg/m²`;
+      elAdsDryWet.textContent = `${(stats.dryDepositedMassKg / 1e9).toFixed(1)} / ${(stats.wetDepositedMassKg / 1e9).toFixed(1)} Mt`;
       elAdsPackets.textContent = stats.adsActivePackets.toLocaleString();
 
       if (baseParams.coupledBuoyancy && !loadedTimeSeries) {
@@ -1776,6 +1864,8 @@ function main(): void {
         rangeGasPct.displayOnly(p.gasMassFractionPct);
         rangePhi.displayOnly(p.meanPhi);
         rangeWetAgg.displayOnly(p.wetAggregationPct);
+        rangeRh.displayOnly(p.ambientRelHumidityPct);
+        rangePrecip.displayOnly(p.precipitationRateMmHr);
         rangePdcFrac.displayOnly(p.pdcCollapseFractionPct);
         rangePdcMu.displayOnly(p.pdcBasalFriction);
         rangeWindSpeed.displayOnly(p.windSpeedMs);

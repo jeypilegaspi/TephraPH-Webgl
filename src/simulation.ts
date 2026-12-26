@@ -163,10 +163,14 @@ export class Tephra4DSimulation {
   public readonly points: THREE.Points;
   public readonly pdcEngine: PyroclasticFlowEngine;
   public readonly adsSolver: AdsDepositionSolver;
-  /** Combined total deposit grid (ADS airfall tephra + PDC ignimbrite) in kg/m^2 */
+  /** Combined total deposit grid (ADS dry + wet airfall tephra + PDC ignimbrite) in kg/m^2 */
   public readonly depositGrid = new Float32Array(DEPOSIT_GRID_RES * DEPOSIT_GRID_RES);
-  /** Pure atmospheric ADS tephra-fall deposit grid (excluding PDC ignimbrite) in kg/m^2 */
+  /** Pure atmospheric ADS tephra-fall deposit grid (dry + wet, excluding PDC ignimbrite) in kg/m^2 */
   public readonly tephraFallGrid = new Float32Array(DEPOSIT_GRID_RES * DEPOSIT_GRID_RES);
+  /** Pure FALL3D dry-deposited airfall tephra grid (gravitational + boundary-layer dry dep) in kg/m^2 */
+  public readonly dryDepositGrid = new Float32Array(DEPOSIT_GRID_RES * DEPOSIT_GRID_RES);
+  /** Pure FALL3D wet-deposited (rainout/washout scavenging) tephra grid in kg/m^2 */
+  public readonly wetDepositGrid = new Float32Array(DEPOSIT_GRID_RES * DEPOSIT_GRID_RES);
 
   // Render buffer attributes
   private readonly positions = new Float32Array(MAX_PARTICLES * 3);
@@ -215,6 +219,7 @@ export class Tephra4DSimulation {
   private pdcAndFallbackDepositedMassKg = 0;
   private lastPhaseLabel = 'Ready';
   private lastIntensity = 0;
+  private lastSurfaceRhPct = 0;
   private lastPlumeSolution: PlumeSolution | null = null;
   private lastRawPlumeSolution: PlumeSolution | null = null;
   private maxUsedParticleSlot = 0;
@@ -305,6 +310,8 @@ export class Tephra4DSimulation {
     this.alphas.fill(0);
     this.depositGrid.fill(0);
     this.tephraFallGrid.fill(0);
+    this.dryDepositGrid.fill(0);
+    this.wetDepositGrid.fill(0);
     this.depositDirty = true;
     this.pdcEngine.reset();
     this.adsSolver.reset();
@@ -384,6 +391,7 @@ export class Tephra4DSimulation {
     const params = state.params;
     const intensity = state.intensity;
     this.lastIntensity = intensity;
+    this.lastSurfaceRhPct = params.fplumeMoistThermodynamics ? params.ambientRelHumidityPct : 0;
 
     const fullPlumeParams =
       intensity > 0.01
@@ -470,6 +478,7 @@ export class Tephra4DSimulation {
     const intensity = state.intensity;
     const useNaturalGusts = !state.isTimeSeriesDriven;
     this.lastIntensity = intensity;
+    this.lastSurfaceRhPct = params.fplumeMoistThermodynamics ? params.ambientRelHumidityPct : 0;
 
     // 1. Solve 1D bent-over Woods (1988) hot-gas plume in true km ASL using instantaneous MER (scaled by intensity).
     //    When post-eruption (intensity <= 0.01) and a cached solution exists, reuse it to avoid redundant ODE passes.
@@ -630,7 +639,9 @@ export class Tephra4DSimulation {
       heightScale,
       useNaturalGusts,
       this.tephraFallGrid,
-      this.depositGrid
+      this.depositGrid,
+      this.dryDepositGrid,
+      this.wetDepositGrid
     );
     if (adsUpdated) {
       this.depositDirty = true;
@@ -1110,7 +1121,7 @@ export class Tephra4DSimulation {
 
   public getStats(): SimulationStats {
     const maxThicknessCm = this.maxDepositKgM2 / 10;
-    const ventAtm = sampleTropicalAtmosphere(this.ventElevKmASL);
+    const ventAtm = sampleTropicalAtmosphere(this.ventElevKmASL, this.lastSurfaceRhPct);
     const pdcStats = this.pdcEngine.getStats();
     return {
       simMinutes: this.simMinutes,
@@ -1131,6 +1142,13 @@ export class Tephra4DSimulation {
       pdcDepositedMassKg: pdcStats.depositedMassKg,
       adsActivePackets: this.adsSolver.getActivePacketCount(),
       adsMaxLoadKgM2: this.adsSolver.getMaxAirfallLoadKgM2(),
+      condensationLevelKmASL: this.lastPlumeSolution?.condensationLevelKmASL ?? null,
+      peakLiquidWaterGKg: this.lastPlumeSolution?.peakLiquidWaterGKg ?? 0,
+      peakIceWaterGKg: this.lastPlumeSolution?.peakIceWaterGKg ?? 0,
+      dryDepositedMassKg: this.adsSolver.getDryDepositedMassKg(),
+      wetDepositedMassKg: this.adsSolver.getWetDepositedMassKg(),
+      dryMaxLoadKgM2: this.adsSolver.getDryMaxLoadKgM2(),
+      wetMaxLoadKgM2: this.adsSolver.getWetMaxLoadKgM2(),
     };
   }
 }

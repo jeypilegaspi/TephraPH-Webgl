@@ -35,6 +35,10 @@ const SUZUKI_LAMBDA = 2.0;
 // Ernst et al. (1996) turbulent plume-margin escape probability parameter
 const MARGIN_SEDIMENTATION_P = 0.32;
 
+// FALL3D-8.0 (Folch et al. 2020) wet deposition scavenging constants: Lambda = A * P^B (s^-1)
+const FALL3D_WET_A = 8.4e-5; // s^-1 per (mm/h)^B
+const FALL3D_WET_B = 0.79;
+
 // Maximum airborne ADS packets pooled (Struct-of-Arrays for zero GC churn)
 const MAX_ADS_PACKETS = 10000;
 
@@ -188,6 +192,8 @@ export class AdsDepositionSolver {
   private readonly umbK = new Float32Array(MAX_ADS_PACKETS);
   private readonly umbMaxVarM2 = new Float32Array(MAX_ADS_PACKETS);
   private readonly becomesAggregated = new Uint8Array(MAX_ADS_PACKETS);
+  private readonly wetPendingMassKg = new Float32Array(MAX_ADS_PACKETS);
+  private readonly wetPendingAgeSec = new Float32Array(MAX_ADS_PACKETS);
 
   private allocCursor = 0;
   private maxUsedSlot = 0;
@@ -197,8 +203,11 @@ export class AdsDepositionSolver {
   private emitAccumMassKg = 0;
   private emitAccumMin = 0;
 
-  // Accounting
-  private depositedMassKg = 0;
+  // Accounting (separated into FALL3D dry vs wet deposition)
+  private dryDepositedMassKg = 0;
+  private wetDepositedMassKg = 0;
+  private dryMaxLoadKgM2 = 0;
+  private wetMaxLoadKgM2 = 0;
   private maxAirfallLoadKgM2 = 0;
   private maxCombinedLoadKgM2 = 0;
 
@@ -274,7 +283,10 @@ export class AdsDepositionSolver {
     this.activePacketCount = 0;
     this.emitAccumMassKg = 0;
     this.emitAccumMin = 0;
-    this.depositedMassKg = 0;
+    this.dryDepositedMassKg = 0;
+    this.wetDepositedMassKg = 0;
+    this.dryMaxLoadKgM2 = 0;
+    this.wetMaxLoadKgM2 = 0;
     this.maxAirfallLoadKgM2 = 0;
     this.maxCombinedLoadKgM2 = 0;
   }
@@ -284,7 +296,23 @@ export class AdsDepositionSolver {
   }
 
   public getDepositedMassKg(): number {
-    return this.depositedMassKg;
+    return this.dryDepositedMassKg + this.wetDepositedMassKg;
+  }
+
+  public getDryDepositedMassKg(): number {
+    return this.dryDepositedMassKg;
+  }
+
+  public getWetDepositedMassKg(): number {
+    return this.wetDepositedMassKg;
+  }
+
+  public getDryMaxLoadKgM2(): number {
+    return this.dryMaxLoadKgM2;
+  }
+
+  public getWetMaxLoadKgM2(): number {
+    return this.wetMaxLoadKgM2;
   }
 
   public getMaxAirfallLoadKgM2(): number {
@@ -333,6 +361,8 @@ export class AdsDepositionSolver {
     this.umbK[slot] = 0;
     this.umbMaxVarM2[slot] = 0;
     this.becomesAggregated[slot] = 0;
+    this.wetPendingMassKg[slot] = 0;
+    this.wetPendingAgeSec[slot] = 0;
   }
 
   /**
@@ -354,9 +384,17 @@ export class AdsDepositionSolver {
     heightScale: number,
     useNaturalGusts: boolean,
     tephraFallGrid: Float32Array,
-    depositGrid: Float32Array
+    depositGrid: Float32Array,
+    dryDepositGrid?: Float32Array,
+    wetDepositGrid?: Float32Array
   ): boolean {
     const dtSec = dtMin * 60.0;
+    const wetCloudTopKm = Math.min(14.0, Math.max(6.5, effLnbKmASL));
+    const wetRatePerSecBase =
+      params.wetDepositionEnabled && params.precipitationRateMmHr > 0.01
+        ? FALL3D_WET_A * Math.pow(params.precipitationRateMmHr, FALL3D_WET_B)
+        : 0;
+    const dryEnabled = params.dryDepositionEnabled !== false;
 
     // 1. Accumulate and emit column-distributed ADS packets
     if (plumeStepMassKg > 0) {
@@ -444,8 +482,13 @@ export class AdsDepositionSolver {
             kh,
             fttSec,
             cPowerLaw,
+            dryEnabled,
+            wetRatePerSecBase,
+            wetCloudTopKm,
             tephraFallGrid,
-            depositGrid
+            depositGrid,
+            dryDepositGrid,
+            wetDepositGrid
           );
           if (res.dirty) dirty = true;
           if (!res.retired) activeCount++;
@@ -457,7 +500,7 @@ export class AdsDepositionSolver {
           activeCount++;
         }
       } else {
-        // Phase B: Gravitational sedimentation + 4D advection + two-regime turbulent diffusion
+        // Phase B: Gravitational sedimentation + FALL3D dry/wet deposition + 4D advection + diffusion
         const res = this.advanceSettlingAndDeposit(
           i,
           x,
@@ -471,8 +514,13 @@ export class AdsDepositionSolver {
           kh,
           fttSec,
           cPowerLaw,
+          dryEnabled,
+          wetRatePerSecBase,
+          wetCloudTopKm,
           tephraFallGrid,
-          depositGrid
+          depositGrid,
+          dryDepositGrid,
+          wetDepositGrid
         );
         if (res.dirty) dirty = true;
         if (!res.retired) activeCount++;
@@ -481,6 +529,11 @@ export class AdsDepositionSolver {
 
     this.activePacketCount = activeCount;
     return dirty;
+  }
+
+  private getPacketDiameterM(idx: number): number {
+    const cid = this.catalogId[idx];
+    return cid >= 0 ? CLAST_CATALOG[cid].diameterM : this.customDiamM[idx];
   }
 
   private getPacketVTermMs(idx: number, altKmASL: number): number {
@@ -504,6 +557,21 @@ export class AdsDepositionSolver {
     return this.cachedVTermMs[idx];
   }
 
+  /**
+   * FALL3D-8.0 (Folch et al. 2020; Zhang et al. 2001) boundary-layer turbulent dry deposition
+   * velocity increment v_d (m/s) for fine ash near rough terrain (z_AGL <= 1.2 km).
+   */
+  private computeBoundaryDryDepBonusMs(diamM: number, vTermMs: number, altKmASL: number): number {
+    if (diamM > 2.0e-4 || altKmASL > this.maxDemKmASL + 1.2) return 0;
+    // Aerodynamic + quasi-laminar surface resistance (u* ~ 0.42 m/s, z0 ~ 0.5 m tropical terrain)
+    const ra = 18.0; // s/m
+    const stokes = (vTermMs * 0.42 * 0.42) / (9.81 * 1.5e-5);
+    const eImp = Math.pow(stokes / (1.0 + stokes), 2.0);
+    const eInt = 0.5 * Math.pow(Math.min(1.0, diamM / 2e-3), 2.0);
+    const rb = 1.0 / Math.max(1e-4, 0.42 * (0.008 + eImp + eInt));
+    return 1.0 / (ra + rb + ra * rb * vTermMs);
+  }
+
   private advanceSettlingAndDeposit(
     idx: number,
     xStart: number,
@@ -517,10 +585,20 @@ export class AdsDepositionSolver {
     kh: number,
     fttSec: number,
     cPowerLaw: number,
+    dryEnabled: boolean,
+    wetRatePerSecBase: number,
+    wetCloudTopKm: number,
     tephraFallGrid: Float32Array,
-    depositGrid: Float32Array
+    depositGrid: Float32Array,
+    dryDepositGrid?: Float32Array,
+    wetDepositGrid?: Float32Array
   ): { retired: boolean; dirty: boolean } {
-    const vTermMs = this.getPacketVTermMs(idx, altStart);
+    const vTermBase = this.getPacketVTermMs(idx, altStart);
+    const diamM = this.getPacketDiameterM(idx);
+    const vTermMs =
+      dryEnabled
+        ? vTermBase + this.computeBoundaryDryDepBonusMs(diamM, vTermBase, altStart)
+        : vTermBase * 0.35;
     const dropKm = (vTermMs * stepSec) / 1000.0;
     const altEnd = altStart - dropKm;
 
@@ -530,6 +608,16 @@ export class AdsDepositionSolver {
     const subSec = stepSec / numSub;
     const subMin = subSec / 60.0;
 
+    // FALL3D-8.0 wet scavenging collection efficiency E_scav(d): 1.0 for fine ash (d <= 100 um),
+    // tapering smoothly for coarse lapilli where gravitational settling already dominates
+    const wetEff =
+      wetRatePerSecBase > 0
+        ? diamM <= 1.0e-4
+          ? 1.0
+          : Math.exp(-Math.pow((diamM - 1.0e-4) / 3.5e-4, 2.0))
+        : 0;
+    const lambdaWet = wetRatePerSecBase * wetEff;
+
     let x = xStart;
     let z = zStart;
     let alt = altStart;
@@ -538,7 +626,10 @@ export class AdsDepositionSolver {
     let dirty = false;
 
     for (let s = 0; s < numSub; s++) {
-      const sVTerm = s === 0 ? vTermMs : this.getPacketVTermMs(idx, alt);
+      const sVBase = s === 0 ? vTermBase : this.getPacketVTermMs(idx, alt);
+      const sVTerm = dryEnabled
+        ? sVBase + this.computeBoundaryDryDepBonusMs(diamM, sVBase, alt)
+        : sVBase * 0.35;
       const yOld = alt;
       const yMidEst = Math.max(0, yOld - 0.5 * ((sVTerm * subSec) / 1000.0));
 
@@ -549,7 +640,11 @@ export class AdsDepositionSolver {
       // Net settling velocity incorporates WRF kinematic orographic vertical wind vy (km/min -> m/s)
       const wOroMs = this.tmpWind.y / 0.06;
       const netFallMs = sVTerm - wOroMs;
-      const yNew = yOld - (netFallMs * subSec) / 1000.0;
+      let yNew = yOld - (netFallMs * subSec) / 1000.0;
+      if (!dryEnabled && yNew < this.minDemKmASL + 0.12) {
+        // When dry deposition is disabled, ash remains suspended in boundary layer unless washed out by rain
+        yNew = this.minDemKmASL + 0.12;
+      }
 
       // Exact two-regime Tephra2 / Suzuki horizontal variance growth (Bonadonna et al. 2005)
       const tMid = tFall + 0.5 * subSec;
@@ -559,19 +654,75 @@ export class AdsDepositionSolver {
           : 4.0 * cPowerLaw * Math.pow(tMid, 1.5) * subSec;
       const sigSqNew = sigSq + dSigSq;
 
+      // FALL3D-8.0 Wet Deposition (below-cloud / in-cloud rain scavenging): dM_wet = M * (1 - exp(-Lambda * dt))
+      if (lambdaWet > 0 && yMidEst <= wetCloudTopKm && this.massKg[idx] > 1.0) {
+        const wetFrac = 1.0 - Math.exp(-lambdaWet * subSec);
+        const scavMass = this.massKg[idx] * wetFrac;
+        this.massKg[idx] -= scavMass;
+        this.wetPendingMassKg[idx] += scavMass;
+        this.wetPendingAgeSec[idx] += subSec;
+
+        const shouldFlushWet =
+          this.wetPendingMassKg[idx] >= 0.04 * (this.massKg[idx] + this.wetPendingMassKg[idx]) ||
+          this.wetPendingAgeSec[idx] >= 90.0 ||
+          this.massKg[idx] <= 1.0;
+
+        if (shouldFlushWet && this.wetPendingMassKg[idx] > 0) {
+          const cxMidM = 0.5 * (x + xNew) * 1000.0;
+          const czMidM = 0.5 * (z + zNew) * 1000.0;
+          const sigmaMidM = Math.sqrt(Math.max(6400.0, 0.5 * (sigSq + sigSqNew)));
+          const didWet = this.depositSliceOntoDem(
+            cxMidM,
+            czMidM,
+            sigmaMidM,
+            this.wetPendingMassKg[idx],
+            -1e9,
+            1e9,
+            true,
+            tephraFallGrid,
+            depositGrid,
+            dryDepositGrid,
+            wetDepositGrid
+          );
+          if (didWet) dirty = true;
+          this.wetPendingMassKg[idx] = 0;
+          this.wetPendingAgeSec[idx] = 0;
+        }
+
+        if (this.massKg[idx] <= 1.0 && this.wetPendingMassKg[idx] <= 0) {
+          this.active[idx] = 0;
+          return { retired: true, dirty };
+        }
+      }
+
       // Check full-GEBCO domain exit (centroid + 3.2*sigma completely outside rectangular GEBCO range)
       const sigmaKm = Math.sqrt(sigSqNew) / 1000.0;
       const marginXKm = HALF_WORLD_X_KM + 3.2 * sigmaKm;
       const marginZKm = HALF_WORLD_Z_KM + 3.2 * sigmaKm;
       if (Math.abs(xNew) > marginXKm || Math.abs(zNew) > marginZKm) {
+        if (this.wetPendingMassKg[idx] > 0) {
+          const didWet = this.depositSliceOntoDem(
+            x * 1000.0,
+            z * 1000.0,
+            Math.sqrt(Math.max(6400.0, sigSq)),
+            this.wetPendingMassKg[idx],
+            -1e9,
+            1e9,
+            true,
+            tephraFallGrid,
+            depositGrid,
+            dryDepositGrid,
+            wetDepositGrid
+          );
+          if (didWet) dirty = true;
+          this.wetPendingMassKg[idx] = 0;
+        }
         this.active[idx] = 0;
         return { retired: true, dirty };
       }
 
-      // Topography-aware ground intersection: use fine 100 m vertical slices for tight near-vent
-      // deposits (sigma < 2 km) and smoothly coarsen up to 450 m for wide distal ash clouds,
-      // maintaining an exact gap-free partition of (-Infinity, +Infinity) across every DEM cell.
-      if (yNew <= this.maxDemKmASL) {
+      // Topography-aware DRY deposition intersection (only when dryDepositionEnabled is true)
+      if (dryEnabled && yNew <= this.maxDemKmASL) {
         const upperBoundKm = this.prevCheckedAltKm[idx];
         const isFinalSlice = yNew <= this.minDemKmASL;
         const minSliceKm = Math.min(0.45, Math.max(0.1, sigmaKm * 0.06));
@@ -582,7 +733,7 @@ export class AdsDepositionSolver {
 
         if (shouldCheckDem) {
           const lowerBoundKm = isFinalSlice ? -1e9 : yNew;
-          if (upperBoundKm > lowerBoundKm) {
+          if (upperBoundKm > lowerBoundKm && this.massKg[idx] > 0) {
             const cxMidM = 0.5 * (x + xNew) * 1000.0;
             const czMidM = 0.5 * (z + zNew) * 1000.0;
             const sigmaMidM = Math.sqrt(Math.max(6400.0, 0.5 * (sigSq + sigSqNew)));
@@ -594,14 +745,35 @@ export class AdsDepositionSolver {
               this.massKg[idx],
               lowerBoundKm,
               upperBoundKm,
+              false,
               tephraFallGrid,
-              depositGrid
+              depositGrid,
+              dryDepositGrid,
+              wetDepositGrid
             );
             if (didDeposit) dirty = true;
             this.prevCheckedAltKm[idx] = lowerBoundKm;
           }
 
           if (isFinalSlice) {
+            // Flush any tiny un-deposited wet mass before retiring
+            if (this.wetPendingMassKg[idx] > 0) {
+              const didWet = this.depositSliceOntoDem(
+                0.5 * (x + xNew) * 1000.0,
+                0.5 * (z + zNew) * 1000.0,
+                Math.sqrt(Math.max(6400.0, 0.5 * (sigSq + sigSqNew))),
+                this.wetPendingMassKg[idx],
+                -1e9,
+                1e9,
+                true,
+                tephraFallGrid,
+                depositGrid,
+                dryDepositGrid,
+                wetDepositGrid
+              );
+              if (didWet) dirty = true;
+              this.wetPendingMassKg[idx] = 0;
+            }
             this.active[idx] = 0;
             return { retired: true, dirty };
           }
@@ -635,8 +807,11 @@ export class AdsDepositionSolver {
     massKg: number,
     lowerBoundKm: number,
     upperBoundKm: number,
+    isWet: boolean,
     tephraFallGrid: Float32Array,
-    depositGrid: Float32Array
+    depositGrid: Float32Array,
+    dryDepositGrid?: Float32Array,
+    wetDepositGrid?: Float32Array
   ): boolean {
     const reachXM = Math.max(CELL_SIZE_X_M * 1.5, 3.2 * sigmaM);
     const reachZM = Math.max(CELL_SIZE_Z_M * 1.5, 3.2 * sigmaM);
@@ -719,6 +894,19 @@ export class AdsDepositionSolver {
                 const newCombined = depositGrid[cellIdx] + deltaLoad;
                 tephraFallGrid[cellIdx] = newAirfall;
                 depositGrid[cellIdx] = newCombined;
+                if (isWet) {
+                  if (wetDepositGrid) {
+                    const nw = wetDepositGrid[cellIdx] + deltaLoad;
+                    wetDepositGrid[cellIdx] = nw;
+                    if (nw > this.wetMaxLoadKgM2) this.wetMaxLoadKgM2 = nw;
+                  }
+                } else {
+                  if (dryDepositGrid) {
+                    const nd = dryDepositGrid[cellIdx] + deltaLoad;
+                    dryDepositGrid[cellIdx] = nd;
+                    if (nd > this.dryMaxLoadKgM2) this.dryMaxLoadKgM2 = nd;
+                  }
+                }
                 addedMassKg += deltaLoad * CELL_AREA_M2;
                 if (newAirfall > this.maxAirfallLoadKgM2) {
                   this.maxAirfallLoadKgM2 = newAirfall;
@@ -734,7 +922,11 @@ export class AdsDepositionSolver {
       }
     }
 
-    this.depositedMassKg += addedMassKg;
+    if (isWet) {
+      this.wetDepositedMassKg += addedMassKg;
+    } else {
+      this.dryDepositedMassKg += addedMassKg;
+    }
     return updatedAny;
   }
 
@@ -746,7 +938,7 @@ export class AdsDepositionSolver {
    *  - Wet/electrostatic aggregation redirects wetAggregationPct% of fine ash (phi >= 2.5)
    *    into the unified accretionary-lapilli aggregate class upon umbrella exit.
    */
-  private computeCatalogWeights(params: SimulationParams): void {
+  private computeCatalogWeights(params: SimulationParams, fplumeWetAggFactor: number): void {
     this.classWeightsBuf.fill(0);
 
     // 1. Main mode across MAIN_PHIS (indices 0..MAIN_PHIS.length - 1)
@@ -759,7 +951,11 @@ export class AdsDepositionSolver {
       mainSum += w;
     }
 
-    const aggFrac = THREE.MathUtils.clamp(params.wetAggregationPct / 100.0, 0, 1);
+    // Couple wet aggregation to FPLUME condensed liquid/ice availability when moist thermodynamics is active
+    const userAggFrac = THREE.MathUtils.clamp(params.wetAggregationPct / 100.0, 0, 1);
+    const aggFrac = params.fplumeMoistThermodynamics
+      ? userAggFrac * (0.25 + 0.75 * fplumeWetAggFactor)
+      : userAggFrac;
     let aggWeightSum = 0;
     for (let i = 0; i < MAIN_PHIS.length; i++) {
       const wBase = 0.78 * (this.classWeightsBuf[i] / Math.max(1e-9, mainSum));
@@ -858,7 +1054,7 @@ export class AdsDepositionSolver {
     const hUmbrellaM = THREE.MathUtils.clamp(colH * 220.0, 1200.0, 6000.0);
     const maxUmbVarM2 = Math.pow(Math.max(1.5, plumeSolution.umbrellaRadiusKm * 1.3) * 1000.0, 2.0);
 
-    this.computeCatalogWeights(params);
+    this.computeCatalogWeights(params, plumeSolution.fplumeWetAggFactor ?? 1.0);
 
     const pendingLayer: number[] = [];
     const pendingCatalogId: number[] = [];
@@ -969,6 +1165,8 @@ export class AdsDepositionSolver {
       this.umbK[slot] = kUmb * umbW;
       this.umbMaxVarM2[slot] = Math.max(rPlumeM * rPlumeM * 2.0, maxUmbVarM2);
       this.becomesAggregated[slot] = umbResidenceSec > 0 ? becomesAgg : 0;
+      this.wetPendingMassKg[slot] = 0;
+      this.wetPendingAgeSec[slot] = 0;
     }
   }
 

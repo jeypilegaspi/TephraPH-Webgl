@@ -1,5 +1,6 @@
 export type WrfWindMode = 'wrf-physics' | 'wrf-netcdf' | 'simple-1d';
 export type WrfPblStability = 'unstable' | 'neutral' | 'stable';
+export type DepositLayerMode = 'total' | 'dry' | 'wet' | 'pdc';
 
 export interface WrfDiagnostics {
   mode: WrfWindMode;
@@ -50,6 +51,16 @@ export interface SimulationParams {
   wrfWindMode: WrfWindMode;
   /** WRF-ARW YSU/sfclay planetary boundary layer stability regime */
   wrfPblStability: WrfPblStability;
+  /** Ambient surface relative humidity (0..100%; 0% = dry air, 75-92% = humid Philippine tropics) */
+  ambientRelHumidityPct: number;
+  /** Enable FALL3D/FPLUME moist plume thermodynamics (entrained H2O vapor + condensation/freezing latent heat) */
+  fplumeMoistThermodynamics: boolean;
+  /** Enable FALL3D dry deposition (gravitational settling + Zhang/Wesely boundary-layer dry deposition) */
+  dryDepositionEnabled: boolean;
+  /** Enable FALL3D wet deposition / below-cloud & in-cloud precipitation scavenging (Lambda = A * P^B) */
+  wetDepositionEnabled: boolean;
+  /** Precipitation / rainfall rate (mm/h, 0..100) driving FALL3D wet deposition washout */
+  precipitationRateMmHr: number;
 }
 
 export interface SimulationStats {
@@ -83,6 +94,20 @@ export interface SimulationStats {
   adsActivePackets: number;
   /** Peak pure ADS atmospheric airfall tephra load (kg/m^2, excluding PDC ignimbrite) */
   adsMaxLoadKgM2: number;
+  /** FPLUME column condensation altitude (km ASL), or null if plume stays unsaturated */
+  condensationLevelKmASL: number | null;
+  /** Peak FPLUME condensed liquid water content in rising column (g/kg mixture) */
+  peakLiquidWaterGKg: number;
+  /** Peak FPLUME frozen ice water content in upper column (g/kg mixture) */
+  peakIceWaterGKg: number;
+  /** Cumulative dry-deposited airfall tephra mass inside domain (kg) */
+  dryDepositedMassKg: number;
+  /** Cumulative wet-deposited (rainout/washout) tephra mass inside domain (kg) */
+  wetDepositedMassKg: number;
+  /** Peak dry airfall load (kg/m^2) */
+  dryMaxLoadKgM2: number;
+  /** Peak wet rainout load (kg/m^2) */
+  wetMaxLoadKgM2: number;
 }
 
 export interface DisplayOptions {

@@ -1,5 +1,9 @@
 /**
- * Philippine Tropical Standard Atmosphere & 3-Regime Volcanic Clast Drag Model.
+ * Philippine Tropical Moist/Dry Standard Atmosphere & 3-Regime Volcanic Clast Drag Model.
+ *
+ * Supports both dry air (RH = 0%) and humid tropical atmospheres (RH > 0%) with
+ * Tetens–Bolton saturation vapor pressure, virtual temperature, moist air density,
+ * and FALL3D/FPLUME water-phase thermodynamic constants (Folch et al. 2016; Mastin 2007).
  *
  * All altitudes are strictly in true kilometers above mean sea level (km ASL),
  * completely decoupled from WebGL visual vertical exaggeration.
@@ -8,10 +12,18 @@
 export const GRAVITY = 9.80665; // m/s^2
 export const R_DRY_AIR = 287.05; // J / (kg * K)
 export const R_WATER_VAPOR = 461.5; // J / (kg * K)
+export const EPSILON_MOIST = R_DRY_AIR / R_WATER_VAPOR; // 0.62199 (M_v / M_d)
 export const CP_DRY_AIR = 1004.0; // J / (kg * K)
 export const CP_WATER_VAPOR = 1996.0; // J / (kg * K)
+export const CP_LIQUID_WATER = 4186.0; // J / (kg * K)
+export const CP_ICE = 2106.0; // J / (kg * K)
 export const CP_SILICATE_ASH = 1100.0; // J / (kg * K)
+export const LATENT_HEAT_VAPOR = 2.501e6; // J / kg (L_v at 0 °C)
+export const LATENT_HEAT_FUSION = 3.337e5; // J / kg (L_f at 0 °C)
+export const LATENT_HEAT_SUBLIMATION = LATENT_HEAT_VAPOR + LATENT_HEAT_FUSION; // 2.8347e6 J / kg
 export const RHO_SOLID_MAGMA = 2500.0; // kg / m^3
+export const RHO_LIQUID_WATER = 1000.0; // kg / m^3
+export const RHO_ICE = 917.0; // kg / m^3
 
 // Philippine tropical atmospheric structure (9°N - 16°N)
 export const TROPICAL_SURFACE_TEMP_K = 300.15; // 27.0 °C
@@ -24,11 +36,24 @@ export const STRATOSPHERE_LAPSE_K_PER_KM = 2.2; // Strong thermal inversion lid
 export interface AtmosphereState {
   altitudeKmASL: number;
   tempK: number;
+  /** Virtual temperature T_v = T * (1 + 0.608 * q) accounting for water vapor buoyancy (K) */
+  virtualTempK: number;
   pressurePa: number;
+  /** Ambient moist air density rho_a = P / (R_d * T_v) (kg/m^3) */
   densityKgM3: number;
   viscosityPaS: number;
   /** Brunt-Vaisala stratification frequency N (s^-1) */
   bruntVaisalaN: number;
+  /** Ambient relative humidity at altitude z (%) */
+  relativeHumidityPct: number;
+  /** Ambient specific humidity q_a (kg water vapor / kg moist air) */
+  specificHumidityKgKg: number;
+  /** Ambient water vapor partial pressure e_a (Pa) */
+  vaporPressurePa: number;
+  /** Moist ambient air specific heat c_pa (J/(kg*K)) */
+  cpAirJKgK: number;
+  /** Moist ambient air gas constant R_a (J/(kg*K)) */
+  rAirJKgK: number;
 }
 
 // Precompute tropopause boundary constants
@@ -43,9 +68,26 @@ const P_TROPOPAUSE_TOP =
 const LAPSE_STRAT_SI = STRATOSPHERE_LAPSE_K_PER_KM / 1000.0;
 
 /**
- * Samples the Philippine tropical atmosphere at true altitude zKmASL (0 to 50 km).
+ * Computes saturation vapor pressure e_s(T) in Pascals (Bolton 1980 / Tetens over liquid water
+ * for T >= 273.15 K, Murray over ice for T <= 253.15 K, smooth mixed-phase blend in between,
+ * matching FALL3D/FPLUME-1.0 Folch et al. 2016).
  */
-export function sampleTropicalAtmosphere(zKmASL: number): AtmosphereState {
+export function computeSaturationVaporPressurePa(tempK: number): number {
+  const tC = Math.max(-100.0, Math.min(100.0, tempK - 273.15));
+  const esWater = 611.2 * Math.exp((17.67 * tC) / (tC + 243.5));
+  if (tempK >= 273.15) return esWater;
+  const esIce = 611.2 * Math.exp((21.875 * tC) / (tC + 265.5));
+  if (tempK <= 253.15) return esIce;
+  const fracLiq = (tempK - 253.15) / 20.0;
+  return esIce + (esWater - esIce) * fracLiq;
+}
+
+/**
+ * Samples the Philippine tropical atmosphere at true altitude zKmASL (0 to 50 km),
+ * optionally incorporating moist air thermodynamics given surface relative humidity (0..100%).
+ * Passing surfaceRhPct = 0 reproduces the dry standard tropical atmosphere identically.
+ */
+export function sampleTropicalAtmosphere(zKmASL: number, surfaceRhPct = 0): AtmosphereState {
   const z = Math.max(0, Math.min(50, zKmASL));
   let tempK: number;
   let pressurePa: number;
@@ -72,20 +114,55 @@ export function sampleTropicalAtmosphere(zKmASL: number): AtmosphereState {
     dTdzSI = LAPSE_STRAT_SI;
   }
 
-  const densityKgM3 = pressurePa / (R_DRY_AIR * tempK);
+  // Tropical vertical humidity profile: humid boundary layer tapering gently across troposphere
+  // and drying rapidly above the tropical cold-point tropopause (16.5 km)
+  const rh0 = Math.max(0, Math.min(100, surfaceRhPct));
+  let relativeHumidityPct = 0;
+  if (rh0 > 0.01) {
+    if (z <= TROPOPAUSE_BASE_KM) {
+      relativeHumidityPct = rh0 * (1.0 - 0.35 * (z / TROPOPAUSE_BASE_KM));
+    } else {
+      relativeHumidityPct = rh0 * 0.65 * Math.exp(-(z - TROPOPAUSE_BASE_KM) / 1.5);
+    }
+  }
+
+  let vaporPressurePa = 0;
+  let specificHumidityKgKg = 0;
+  if (relativeHumidityPct > 0.01) {
+    const esPa = computeSaturationVaporPressurePa(tempK);
+    vaporPressurePa = Math.min(pressurePa * 0.45, (relativeHumidityPct / 100.0) * esPa);
+    specificHumidityKgKg =
+      (EPSILON_MOIST * vaporPressurePa) /
+      Math.max(1.0, pressurePa - (1.0 - EPSILON_MOIST) * vaporPressurePa);
+  }
+
+  // Moist virtual temperature & ideal-gas moist air density (FPLUME Eq. 3)
+  const virtualTempK = tempK * (1.0 + 0.608 * specificHumidityKgKg);
+  const densityKgM3 = pressurePa / (R_DRY_AIR * virtualTempK);
+  const cpAirJKgK =
+    (1.0 - specificHumidityKgKg) * CP_DRY_AIR + specificHumidityKgKg * CP_WATER_VAPOR;
+  const rAirJKgK =
+    (1.0 - specificHumidityKgKg) * R_DRY_AIR + specificHumidityKgKg * R_WATER_VAPOR;
+
   // Sutherland's formula for dynamic viscosity of air (Pa*s)
   const viscosityPaS = (1.458e-6 * Math.pow(tempK, 1.5)) / (tempK + 110.4);
-  // Brunt-Vaisala frequency N = sqrt((g/T) * (dT/dz + g/c_p))
-  const nSq = Math.max(1e-6, (GRAVITY / tempK) * (dTdzSI + GRAVITY / CP_DRY_AIR));
+  // Brunt-Vaisala frequency N = sqrt((g/T_v) * (dT/dz + g/c_pa))
+  const nSq = Math.max(1e-6, (GRAVITY / virtualTempK) * (dTdzSI + GRAVITY / cpAirJKgK));
   const bruntVaisalaN = Math.sqrt(nSq);
 
   return {
     altitudeKmASL: z,
     tempK,
+    virtualTempK,
     pressurePa,
     densityKgM3,
     viscosityPaS,
     bruntVaisalaN,
+    relativeHumidityPct,
+    specificHumidityKgKg,
+    vaporPressurePa,
+    cpAirJKgK,
+    rAirJKgK,
   };
 }
 
