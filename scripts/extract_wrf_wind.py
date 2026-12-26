@@ -13,7 +13,7 @@ WRF-ARW Wind Field Extractor & Namelist Generator for TephraPH WebGL.
    Example:
      python scripts/extract_wrf_wind.py path/to/wrfout_d01_2020-01-12_06_00_00 --volcano taal
 
-2) Generate a ready-to-run WRF-ARW namelist.input configured for Desktop/WRF/run centered
+2) Generate a ready-to-run WRF-ARW namelist.input configured for <WRF_ROOT>/run centered
    on any of the 6 Philippine active volcanoes:
 
    Example:
@@ -219,7 +219,7 @@ def build_wrf_namelist(volcano_id: str) -> str:
     v = VOLCANOES[volcano_id]
     return f"""! WRF-ARW namelist.input for {v['name']} ({v['lat']} N, {v['lon']} E)
 ! Matches TephraPH WebGL 120 km x 120 km volcano domain (2 km resolution, 45 vertical eta levels)
-! Place in Desktop/WRF/run/ alongside WPS met_em.d01.* files, then extract output with:
+! Place in <WRF_ROOT>/run/ alongside WPS met_em.d01.* files, then extract output with:
 !   python scripts/extract_wrf_wind.py wrfout_d01_* --volcano {volcano_id}
 
 &time_control

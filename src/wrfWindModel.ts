@@ -16,7 +16,7 @@ import {
 
 export type { WrfDiagnostics };
 
-// Exact physical constants from Desktop/WRF/share/module_model_constants.F
+// Exact physical constants from NCAR WRF-ARW share/module_model_constants.F
 export const WRF_G = 9.81; // m/s^2
 export const WRF_RD = 287.0; // J/(kg*K)
 export const WRF_CP = 1004.5; // J/(kg*K)
@@ -81,7 +81,7 @@ export interface LoadedWrfWindGrid {
  * WRF-ARW 3D/4D Atmospheric Wind Model Engine.
  *
  * Supports two WRF operational modes + legacy 1D comparison mode:
- *  1. 'wrf-physics': Port of NCAR WRF-ARW atmospheric wind modules from Desktop/WRF:
+ *  1. 'wrf-physics': Port of NCAR WRF-ARW atmospheric wind parameterizations:
  *     - share/module_model_constants.F (WRF physical constants & Coriolis f = 2*Omega*sin(lat))
  *     - phys/module_sf_sfclay.F (Monin-Obukhov similarity surface layer, Charnock/land z0, psi_m)
  *     - phys/module_bl_ysu.F & module_bl_mrf.F (YSU/MRF PBL depth, cubic K-profile & Ekman turning)
@@ -369,7 +369,7 @@ export class WrfWindModel {
       return this.sampleFreeAtmosphereKmMin(altKmASL, simMinutes, params, out, useNaturalGusts);
     }
 
-    // Mode 1 (Default): WRF-ARW 3D Atmospheric Wind Physics (Desktop/WRF)
+    // Mode 1 (Default): WRF-ARW 3D Atmospheric Wind Physics (Parametric)
     // Step 1: Free-atmosphere synoptic/geostrophic background wind at altKmASL
     this.sampleFreeAtmosphereKmMin(altKmASL, simMinutes, params, out, useNaturalGusts);
     let vx = out.x;
@@ -1156,7 +1156,7 @@ export function parseWrfNetCdf3Buffer(
           const uGrid = 0.5 * (uStag[jU + i] + uStag[jU + i + 1]);
           const vGrid = 0.5 * (vStag[jV0 + i] + vStag[jV1 + i]);
 
-          // Grid-to-earth rotation (Desktop/WRF/phys/module_bl_gwdo_gsl.F lines 179-180)
+          // Grid-to-earth rotation (NCAR WRF-ARW phys/module_bl_gwdo_gsl.F lines 179-180)
           const ca = hasRot ? cosAlpha![j2d + i] : 1.0;
           const sa = hasRot ? sinAlpha![j2d + i] : 0.0;
           uEastMs[dst] = uGrid * ca - vGrid * sa;

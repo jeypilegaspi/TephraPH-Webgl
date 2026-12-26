@@ -1,6 +1,6 @@
 # TephraPH WebGL — Headless Ground-Truth Validation Results
 
-Executed using [run_validation.ts](file:///C:/Users/John%20Paul/Desktop/Tephra4D%20WebGL/scripts/run_validation.ts), which runs the exact TephraPH WebGL TypeScript physics engine (`solveHotGasPlume`, `WrfWindModel`, `AdsDepositionSolver`, `PyroclasticFlowEngine`, `Tephra4DSimulation`, `evaluateSimulationState`) on the full-range GEBCO DEM (`public/dem/gebco_full.bin`, `2881 × 3001`, `30″`).
+Executed using [run_validation.ts](../scripts/run_validation.ts), which runs the exact TephraPH WebGL TypeScript physics engine (`solveHotGasPlume`, `WrfWindModel`, `AdsDepositionSolver`, `PyroclasticFlowEngine`, `Tephra4DSimulation`, `evaluateSimulationState`) on the full-range GEBCO DEM (`public/dem/gebco_full.bin`, `2881 × 3001`, `30″`).
 
 ---
 
