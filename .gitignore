@@ -3,3 +3,4 @@ dist
 .DS_Store
 *.local
 MODEL_VALIDATION.md
+validation/VALIDATION_RESULTS.md
