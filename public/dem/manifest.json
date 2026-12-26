@@ -1,58 +1,76 @@
 {
   "source": "gebco_2019_n25.0_s0.0_w110.0_e134.0.nc",
-  "resolutionArcSec": 15.0,
-  "worldSizeKm": 120.0,
-  "gridSize": 257,
+  "resolutionArcSec": 30.0,
+  "nativeResolutionArcSec": 15.0,
+  "worldSizeKm": 2783.0,
+  "gridSize": 2881,
   "dtype": "int16",
   "units": "meters",
+  "unified": true,
+  "fullRange": {
+    "file": "gebco_full.bin",
+    "latMin": 0.0,
+    "latMax": 25.0,
+    "lonMin": 110.0,
+    "lonMax": 134.0,
+    "gridWidth": 2881,
+    "gridHeight": 3001,
+    "centerLat": 12.5,
+    "centerLon": 122.0,
+    "worldWidthKm": 2608.351,
+    "worldHeightKm": 2783.0,
+    "minElevationM": -10013,
+    "maxElevationM": 3917,
+    "resolutionArcSec": 30.0
+  },
   "volcanoes": {
     "mayon": {
-      "file": "mayon.bin",
+      "file": "gebco_full.bin",
       "centerLat": 13.257,
       "centerLon": 123.685,
-      "centerElevationM": 2213,
-      "minElevationM": -1206,
-      "maxElevationM": 2213
+      "centerElevationM": 2042,
+      "minElevationM": -1163,
+      "maxElevationM": 2091
     },
     "taal": {
-      "file": "taal.bin",
+      "file": "gebco_full.bin",
       "centerLat": 14.002,
       "centerLon": 120.993,
-      "centerElevationM": 173,
-      "minElevationM": -1050,
-      "maxElevationM": 1997
+      "centerElevationM": 116,
+      "minElevationM": -1028,
+      "maxElevationM": 1956
     },
     "pinatubo": {
-      "file": "pinatubo.bin",
+      "file": "gebco_full.bin",
       "centerLat": 15.143,
       "centerLon": 120.35,
-      "centerElevationM": 916,
-      "minElevationM": -2537,
-      "maxElevationM": 1964
+      "centerElevationM": 923,
+      "minElevationM": -2525,
+      "maxElevationM": 1931
     },
     "kanlaon": {
-      "file": "kanlaon.bin",
+      "file": "gebco_full.bin",
       "centerLat": 10.412,
       "centerLon": 123.132,
-      "centerElevationM": 2304,
-      "minElevationM": -509,
-      "maxElevationM": 2304
+      "centerElevationM": 2184,
+      "minElevationM": -505,
+      "maxElevationM": 2213
     },
     "bulusan": {
-      "file": "bulusan.bin",
+      "file": "gebco_full.bin",
       "centerLat": 12.769,
       "centerLon": 124.056,
-      "centerElevationM": 1434,
-      "minElevationM": -3478,
-      "maxElevationM": 2180
+      "centerElevationM": 1247,
+      "minElevationM": -3451,
+      "maxElevationM": 2091
     },
     "hibok-hibok": {
-      "file": "hibok-hibok.bin",
+      "file": "gebco_full.bin",
       "centerLat": 9.203,
       "centerLon": 124.673,
-      "centerElevationM": 1187,
-      "minElevationM": -2030,
-      "maxElevationM": 2296
+      "centerElevationM": 1056,
+      "minElevationM": -2029,
+      "maxElevationM": 2254
     }
   }
 }

@@ -19,8 +19,24 @@ This document summarizes every physical equation implemented in **TephraPH WebGL
     - Sutherland, W. (1893). *The viscosity of gases and molecular force*. Philosophical Magazine, 36(223), 507–531.
     - Jennings, S. G. (1988). *The mean free path in air*. Journal of Aerosol Science, 19(2), 159–166.
 
-- **4D Tropical Wind Profile (`src/windArrows.ts`)**:
-  - Gaussian upper-tropospheric jet peaking at $15\text{ km}$ ASL beneath the tropical tropopause: $f_{\text{jet}}(z) = 0.23 + 0.77\exp\big(-((z - 15)/8.5)^2\big)$, combined with linear directional wind shear across $0\text{–}25\text{ km}$ ASL and optional mild sinusoidal gust/azimuth modulation when running in manual mode (disabled when time-series forcing is active).
+- **4D WRF-ARW 3D Atmospheric Wind Model (`src/wrfWindModel.ts`, `src/windArrows.ts`, `scripts/extract_wrf_wind.py`)**:
+  - **Mode 1 — WRF-ARW 3D Physics (ported from `Desktop/WRF` Fortran modules)**:
+    - *Model Constants & Coriolis* (`Desktop/WRF/share/module_model_constants.F`): $g = 9.81\text{ m/s}^2$, $R_d = 287.0\text{ J/(kg}\cdot\text{K)}$, $c_p = 1004.5\text{ J/(kg}\cdot\text{K)}$, $\kappa = 0.4$, $\Omega_E = 7.2921\times 10^{-5}\text{ rad/s}$, Coriolis parameter $f = 2\Omega_E\sin\phi$.
+    - *Monin–Obukhov Surface Layer* (`Desktop/WRF/phys/module_sf_sfclay.F`): Land-use/Charnock aerodynamic roughness $z_0$ ($0.0012\text{ m}$ over sea, $0.35\text{–}0.85\text{ m}$ over tropical lowland/montane forest/volcanic rock), friction velocity $u_* = \kappa U / [\ln(h_{\text{PBL}}/z_0) - \psi_m(h_{\text{PBL}}/L)]$, and stability correction $\psi_m(z/L)$ (Paulson 1970 unstable Regime 4; Blackadar/Holtslag–DeBruin stable Regimes 1–2).
+    - *YSU/MRF Planetary Boundary Layer & Ekman Turning* (`Desktop/WRF/phys/module_bl_ysu.F`, `module_bl_mrf.F`): Stability-dependent PBL depth $h_{\text{PBL}}$ (`unstable` Tropical Daytime $1350\text{ m}$ land / $680\text{ m}$ sea, `neutral` $950\text{ m}$ / $560\text{ m}$, `stable` Nocturnal $440\text{ m}$ / $380\text{ m}$) with Northern Hemisphere Coriolis–Ekman counterclockwise cross-isobaric backing toward the surface.
+    - *Orographic Blocking, Beljaars TOFD & Kinematic Vertical Velocity* (`Desktop/WRF/phys/module_bl_gwdo_gsl.F`, `dyn_em/module_em.F`): Mountain Froude number $\text{Fr} = U / (N H)$ governing subcritical windward flow splitting and leeward wake shelter ($\text{Fr} < 1.25$), Beljaars et al. (2004) turbulent orographic form drag ($H_{\text{efold}} = 1.5\text{ km}$), and terrain-following vertical velocity $w_{\text{oro}} = (\mathbf{u}_h \cdot \nabla h)\exp(-z_{\text{AGL}}/H_{\text{dec}})$ coupled directly into plume bending, ADS tephra settling, and 3D particle advection.
+    - *2D Smagorinsky Horizontal Deformation Diffusivity* (`Desktop/WRF/dyn_em/module_diffusion_em.F`, `km_opt = 4`): $K_{h,\text{smag}} = (c_s \Delta x)^2 |D|$ with $c_s = 0.25$.
+  - **Mode 2 — Direct WRF-ARW NetCDF-3 (`wrfout_d01_*`) & `.wrfwind.json` 4D Wind Cubes**:
+    - Pure TypeScript NetCDF-3 (CDF-1 / CDF-2) reader and Python extractor (`scripts/extract_wrf_wind.py`, with `--generate-namelist`) performing Arakawa-C horizontal/vertical destaggering of `U`, `V`, `W`, geopotential height $Z = (\text{PH} + \text{PHB})/g$, grid-to-earth wind rotation via `COSALPHA`/`SINALPHA`, and 4D quadrilinear $(x, z, z_{\text{ASL}}, t)$ interpolation.
+  - **Mode 3 — Simple 1D Tropical Jet (Comparison Baseline)**:
+    - Gaussian upper-tropospheric jet peaking at $15\text{ km}$ ASL beneath the tropical tropopause: $f_{\text{jet}}(z) = 0.23 + 0.77\exp\big(-((z - 15)/8.5)^2\big)$, combined with linear directional wind shear across $0\text{–}25\text{ km}$ ASL.
+  - **References**:
+    - Skamarock, W. C., Klemp, J. B., Dudhia, J., Gill, D. O., Liu, Z., Berner, J., Wang, W., Powers, J. G., Duda, M. G., Barker, D. M., & Huang, X.-Y. (2019). *A Description of the Advanced Research WRF Model Version 4*. NCAR Technical Note NCAR/TN-556+STR, 145 pp.
+    - Hong, S.-Y., Noh, Y., & Dudhia, J. (2006). *A new vertical diffusion package with an explicit treatment of entrainment processes (YSU PBL)*. Monthly Weather Review, 134(9), 2318–2341.
+    - Jiménez, P. A., Dudhia, J., González-Rouco, J. F., Navarro, J., Montávez, J. P., & García-Bustamante, E. (2012). *A revised scheme for the WRF surface layer formulation*. Monthly Weather Review, 140(3), 898–918.
+    - Beljaars, A. C. M., Brown, A. R., & Wood, N. (2004). *A new parametrization of turbulent orographic form drag*. Quarterly Journal of the Royal Meteorological Society, 130(599), 1327–1347.
+    - Paulson, C. A. (1970). *The mathematical representation of wind speed and temperature profiles in the unstable atmospheric surface layer*. Journal of Applied Meteorology, 9(6), 857–861.
+    - Smagorinsky, J. (1963). *General circulation experiments with the primitive equations: I. The basic experiment*. Monthly Weather Review, 91(3), 99–164.
 
 ---
 
@@ -80,11 +96,27 @@ $$u_r(r) = \frac{2}{3}\left(\frac{3\lambda N Q}{2\pi}\right)^{1/2} r^{-1/2}$$
 
 ---
 
-## 5. Advection–Diffusion, Solid Mass Conservation & Wet Ash Aggregation (`src/simulation.ts`)
-- **Stochastic Fickian Turbulent Diffusion** ($\Delta x = \mathcal{N}(0, 1)\sqrt{2 K_h \Delta t}$ with physical $K_h$ in $\text{m}^2/\text{s}$ and vertical eddy diffusivity $K_z = 0.02 K_h$) & **Exact Solid-Tephra Mass Conservation** ($dM_{\text{solid}} = \text{MER}\cdot I(t)\cdot(1 - n_{g0})\,\Delta t$, $\sigma = m_p / A_{\text{cell}}$ in $\text{kg/m}^2$; estimated tephra-fall thickness assumes bulk deposit density $\rho_{\text{dep}} = 1000\text{ kg/m}^3$, i.e. $1\text{ kg/m}^2 = 1\text{ mm}$):
-  - **Reference**: Bonadonna, C., Connor, C. B., Houghton, B. F., Connor, L., Byrne, M., Laing, A., & Hincks, T. K. (2005). *Probabilistic modeling of tephra dispersal: Hazard assessment of a multiphase rhyolitic eruption at Tarawera, New Zealand (Tephra2)*. Journal of Geophysical Research: Solid Earth, 110(B3), B03203.
-- **Wet / Electrostatic Fine-Ash Aggregation** ($\Phi \ge 2.5$ binding into porous accretionary lapilli, $d_{\text{agg}} \approx 0.35\text{–}0.85\text{ mm}$, $\rho_{\text{agg}} \approx 650\text{ kg/m}^3$):
+## 5. 4D Stratified Advection–Diffusion–Sedimentation (ADS) Deposition Model (`src/adsSolver.ts`, `src/simulation.ts`)
+Replaces stochastic particle binning for airfall tephra with a continuous, mass-conserving **4D Advection–Diffusion–Sedimentation (ADS)** equation solved across discrete grain-size & density classes $j$ on the full-range GEBCO regional grid (`385 × 385` spanning $2608.35 \times 2783.0\text{ km}$):
+$$\frac{\partial C_j}{\partial t} + u_x(y, t)\frac{\partial C_j}{\partial x} + u_z(y, t)\frac{\partial C_j}{\partial z} - \frac{\partial}{\partial y}\big(v_{s,j}(y)\, C_j\big) = K_h(t)\left(\frac{\partial^2 C_j}{\partial x^2} + \frac{\partial^2 C_j}{\partial z^2}\right) + S_j(x, y, z, t)$$
+- **Coupled Near-Vent & Column Source Term $S_j(x,y,z,t)$**:
+  - Discretizes the solved 1D bent-over Woods/MTT plume into 16 stretched vertical source layers (concentrated in the lower 35% of the column for accurate near-vent flank deposition) carrying exact wind-bent centerline offsets $(x_c(z_k), z_c(z_k))$ and finite initial plume radius variance $\sigma_0^2(z_k) = R_{\text{plume}}^2(z_k)$.
+  - Combines **Ernst et al. (1996) / Bursik et al. (1992)** turbulent column-margin sedimentation ($\frac{dQ_j}{dz} = -\frac{p_s v_{s,j}}{r w} Q_j$) and **Carey & Sparks (1986)** clast support ceiling ($v_{s,j} \ge 0.85\, w$) with the **Suzuki (1983) / Pfeiffer et al. (2005)** vertical mass-release distribution:
+    $$f_{\text{Suzuki}}(\zeta) \propto \left[(1 - \zeta)\exp\big(A(\zeta - 1)\big)\right]^\lambda, \qquad \zeta = \frac{z - z_v}{H_{\text{col}}}$$
+  - Umbrella-zone layers spread radially via **Costa et al. (2013)** gravity-current expansion during their **Sparks et al. (1997)** umbrella residence timescale $\tau_{\text{umb}} = H_{\text{umb}} / v_{s,j}$, capturing upwind & proximal collar fallout.
+- **Two-Regime Horizontal Turbulent Diffusion (Suzuki 1983; Bonadonna et al. 2005 *Tephra2*)**:
+  - Linear **Fickian regime** ($t < \text{FTT}$, near-vent coarse clasts): $\frac{d\sigma^2}{dt} = 4 K_h$ ($\sigma^2 = \sigma_0^2 + 4 K_h t$).
+  - $C^1$-continuous **atmospheric power-law regime** ($t \ge \text{FTT}$, medial/distal fine ash): $\frac{d\sigma^2}{dt} = 4 C_{\text{diff}}\, t^{3/2}$ with $C_{\text{diff}} = K_h / \text{FTT}^{3/2}$ ($\sigma^2 \sim \frac{8}{5} C_{\text{diff}} t^{5/2}$).
+- **Topography-Aware Separable `erf()` Cell Integration & Exact Mass Conservation**:
+  - Each descending ADS tephra sheet intersects every 500 m DEM grid cell at its exact true elevation $h_{\text{DEM}}(x,z)$ using the exact 2D analytical cell integral $P_x(gx)\cdot P_z(gz)$ via $\operatorname{erf}(\cdot)$, guaranteeing alias-free, machine-precision mass conservation even when $\sigma < \Delta x$ near the summit vent ($dM_{\text{solid}} = \text{MER}\cdot I(t)\cdot(1 - n_{g0})\,\Delta t$; estimated tephra-fall thickness assumes $\rho_{\text{dep}} = 1000\text{ kg/m}^3$, i.e. $1\text{ kg/m}^2 = 1\text{ mm}$).
+- **Wet / Electrostatic Fine-Ash Aggregation** ($\Phi \ge 2.5$ binding into porous accretionary lapilli, $d_{\text{agg}} \approx 0.55\text{ mm}$, $\rho_{\text{agg}} \approx 650\text{ kg/m}^3$ upon exiting the humid umbrella):
   - **References**:
+    - Suzuki, T. (1983). *A theoretical model for dispersion of tephra*. In *Arc Volcanism: Physics and Tectonics*, 95–113. Terra Scientific Publishing.
+    - Armienti, P., Macedonio, G., & Pareschi, M. T. (1988). *A numerical model for simulation of tephra transport and deposition: Applications to May 18, 1980, Mount St. Helens eruption*. Journal of Geophysical Research: Solid Earth, 93(B6), 6463–6476.
+    - Bursik, M. I., Sparks, R. S. J., Gilbert, J. S., & Carey, S. N. (1992). *Sedimentation of tephra by volcanic plumes: I. Theory and its comparison with a study of the Fogo A Plinian deposit, Sao Miguel (Azores)*. Bulletin of Volcanology, 54(4), 329–344.
+    - Pfeiffer, T., Costa, A., & Macedonio, G. (2005). *A model for the numerical simulation of tephra fall deposits*. Journal of Volcanology and Geothermal Research, 140(4), 273–294.
+    - Bonadonna, C., Connor, C. B., Houghton, B. F., Connor, L., Byrne, M., Laing, A., & Hincks, T. K. (2005). *Probabilistic modeling of tephra dispersal: Hazard assessment of a multiphase rhyolitic eruption at Tarawera, New Zealand (Tephra2)*. Journal of Geophysical Research: Solid Earth, 110(B3), B03203.
+    - Connor, L. J., & Connor, C. B. (2006). *Inversion is the key to dispersion: understanding eruption dynamics by inverting tephra fallout*. In *Statistics in Volcanology*, Geological Society of London, 231–242.
     - Cornell, W., Carey, S., & Sigurdsson, H. (1983). *Computer simulation of transport and deposition of the Campanian Y-5 ash*. Journal of Volcanology and Geothermal Research, 17(1–4), 89–109.
     - Costa, A., Folch, A., & Macedonio, G. (2010). *A model for wet aggregation of ash particles in volcanic plumes and clouds: 1. Theoretical formulation*. Journal of Geophysical Research: Solid Earth, 115(B9), B09201.
 - **Philippine Historical Eruption Calibration**:
@@ -106,3 +138,12 @@ Models partial and full column-collapse ignimbrites & surges separately from buo
   - Branney, M. J., & Kokelaar, P. (2002). *Pyroclastic Density Currents and the Sedimentation of Ignimbrites*. Geological Society of London, Memoir 27.
   - Kelfoun, K., & Druitt, T. H. (2005). *Numerical modeling of the emplacement of Socompa rock avalanche, Chile*. Journal of Geophysical Research: Solid Earth, 110(B12), B12202.
   - Ogburn, S. E., & Calder, E. S. (2017). *The relative effectiveness of empirical and physical models for simulating the dense undercurrent of pyroclastic flows under different emplacement conditions*. Frontiers in Earth Science, 5, 83.
+
+---
+
+## 7. Full-Range Unified GEBCO Regional Bathymetry & Topography (`src/demLoader.ts`, `src/terrain.ts`, `scripts/extract_gebco_dems.py`)
+- **Full-Domain Regional Coverage**: Uses the entire GEBCO 2019 NetCDF extent (`gebco_2019_n25.0_s0.0_w110.0_e134.0.nc`, $0^\circ\text{N}\text{–}25^\circ\text{N}$, $110^\circ\text{E}\text{–}134^\circ\text{E}$, $2608.351 \times 2783.0\text{ km}$) as a single continuous, un-spliced uniform $30''$ ($2881 \times 3001$, $\sim 906 \times 928\text{ m}$) elevation/bathymetry grid (`public/dem/gebco_full.bin`, Int16 LE meters, capturing deep ocean trenches down to $-10,013\text{ m}$ in the Philippine Trench through high peaks up to $+3,917\text{ m}$).
+- **Exact World-Coordinate Projection**: Centered at $(12.5^\circ\text{N}, 122.0^\circ\text{E})$ with $+X$ East ($\Delta x = 2608.351\text{ km}$) and $+Z$ South ($\Delta z = 2783.0\text{ km}$). Every Philippine volcano (Mayon, Taal, Pinatubo, Kanlaon, Bulusan, Hibok-Hibok), its surrounding towns, plumes, PDCs, and distal ashfall transport operate at their true geographic positions across the archipelago.
+- **Seamless 16×16 Chunked WebGL Rendering & 3D Render Distance**: Decouples GPU viewport rendering from regional hazard physics via a unified $16 \times 16$ spatial chunk grid with watertight $5{:}1$ LOD edge-stitching ($160 \times 160$ ~1 km chunks near camera, $32 \times 32$ chunks at distance) and user-adjustable 3D Render Distance culling + horizon fog, while ADS/PDC deposition, CSV export, and 2D cartographic Raster PNG export always evaluate the entire GEBCO domain.
+- **Reference**:
+  - GEBCO Bathymetric Compilation Group (2019). *The GEBCO_2019 Grid — a continuous terrain model of the global oceans and land*. British Oceanographic Data Centre, National Oceanography Centre, NERC, UK. doi:10.5285/836f016a-33be-6ddc-e053-6c86abc0788e.

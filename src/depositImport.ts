@@ -1,4 +1,11 @@
-import { DEPOSIT_GRID_RES, VolcanoPreset, WORLD_SIZE_KM } from './types';
+import {
+  DEPOSIT_GRID_RES,
+  geoToWorldKm,
+  VolcanoPreset,
+  WORLD_HEIGHT_KM,
+  WORLD_WIDTH_KM,
+  worldKmToGeo,
+} from './types';
 
 export type DepositValueUnit = 'auto' | 'kg_m2' | 'cm' | 'mm';
 
@@ -12,33 +19,37 @@ export interface ImportedDepositResult {
   grid: Float32Array;
 }
 
-const HALF_WORLD = WORLD_SIZE_KM * 0.5;
-const KM_PER_DEG_LAT = 111.32;
+const HALF_WORLD_X = WORLD_WIDTH_KM * 0.5;
+const HALF_WORLD_Z = WORLD_HEIGHT_KM * 0.5;
 
+/**
+ * Projects geographic (lat, lon) in degrees to full-GEBCO world (xKm, zKm).
+ * Preserves optional preset argument for backwards compatibility.
+ */
 export function latLonToWorldKm(
   lat: number,
   lon: number,
-  preset: VolcanoPreset
+  _preset?: VolcanoPreset
 ): [number, number] {
-  const kmPerDegLon = KM_PER_DEG_LAT * Math.cos((preset.lat * Math.PI) / 180);
-  const xKm = (lon - preset.lon) * kmPerDegLon;
-  // North = -Z in Three.js world space
-  const zKm = (preset.lat - lat) * KM_PER_DEG_LAT;
-  return [xKm, zKm];
+  return geoToWorldKm(lat, lon);
 }
 
+/**
+ * Inverse projection from full-GEBCO world (xKm, zKm) to geographic (lat, lon) in degrees.
+ * Preserves optional preset argument for backwards compatibility.
+ */
 export function worldKmToLatLon(
   xKm: number,
   zKm: number,
-  preset: VolcanoPreset
+  _preset?: VolcanoPreset
 ): [number, number] {
-  const kmPerDegLon = KM_PER_DEG_LAT * Math.cos((preset.lat * Math.PI) / 180);
-  const lat = preset.lat - zKm / KM_PER_DEG_LAT;
-  const lon = preset.lon + xKm / kmPerDegLon;
-  return [lat, lon];
+  return worldKmToGeo(xKm, zKm);
 }
 
-function unitScaleToKgM2(unit: DepositValueUnit, detectedHint?: string): { scale: number; label: 'kg/m²' | 'cm' | 'mm' } {
+function unitScaleToKgM2(
+  unit: DepositValueUnit,
+  detectedHint?: string
+): { scale: number; label: 'kg/m²' | 'cm' | 'mm' } {
   if (unit === 'cm') return { scale: 10.0, label: 'cm' };
   if (unit === 'mm') return { scale: 1.0, label: 'mm' };
   if (unit === 'kg_m2') return { scale: 1.0, label: 'kg/m²' };
@@ -67,41 +78,48 @@ function gridPointsToDepositArray(points: DepositPoint[]): {
       Number.isFinite(p.zKm) &&
       Number.isFinite(p.kgM2) &&
       p.kgM2 >= 0 &&
-      Math.abs(p.xKm) <= HALF_WORLD &&
-      Math.abs(p.zKm) <= HALF_WORLD
+      Math.abs(p.xKm) <= HALF_WORLD_X &&
+      Math.abs(p.zKm) <= HALF_WORLD_Z
   );
 
   if (inBounds.length === 0) {
     return { grid, inBoundsCount: 0, maxDepositKgM2: 0 };
   }
 
-  const cellKm = WORLD_SIZE_KM / (DEPOSIT_GRID_RES - 1);
+  const maxIdx = DEPOSIT_GRID_RES - 1;
+  const cellXKm = WORLD_WIDTH_KM / maxIdx;
+  const cellZKm = WORLD_HEIGHT_KM / maxIdx;
 
   if (inBounds.length <= 450) {
     // Sparse scattered field observations -> smooth Gaussian / IDW interpolation
     const weightSum = new Float32Array(DEPOSIT_GRID_RES * DEPOSIT_GRID_RES);
-    const radiusKm = inBounds.length < 25 ? 14.0 : inBounds.length < 120 ? 9.5 : 5.5;
-    const radiusCells = Math.ceil(radiusKm / cellKm);
+    const minRadius = Math.max(cellXKm, cellZKm) * 2.6;
+    const radiusKm = Math.max(
+      minRadius,
+      inBounds.length < 25 ? 28.0 : inBounds.length < 120 ? 18.0 : 12.0
+    );
+    const radiusCellsX = Math.ceil(radiusKm / cellXKm);
+    const radiusCellsZ = Math.ceil(radiusKm / cellZKm);
     const sigmaSq = Math.pow(radiusKm * 0.42, 2);
 
     for (const pt of inBounds) {
-      const cx = Math.round(((pt.xKm + HALF_WORLD) / WORLD_SIZE_KM) * (DEPOSIT_GRID_RES - 1));
-      const cz = Math.round(((pt.zKm + HALF_WORLD) / WORLD_SIZE_KM) * (DEPOSIT_GRID_RES - 1));
+      const cx = Math.round(((pt.xKm + HALF_WORLD_X) / WORLD_WIDTH_KM) * maxIdx);
+      const cz = Math.round(((pt.zKm + HALF_WORLD_Z) / WORLD_HEIGHT_KM) * maxIdx);
 
-      const minZ = Math.max(0, cz - radiusCells);
-      const maxZ = Math.min(DEPOSIT_GRID_RES - 1, cz + radiusCells);
-      const minX = Math.max(0, cx - radiusCells);
-      const maxX = Math.min(DEPOSIT_GRID_RES - 1, cx + radiusCells);
+      const minZ = Math.max(0, cz - radiusCellsZ);
+      const maxZ = Math.min(maxIdx, cz + radiusCellsZ);
+      const minX = Math.max(0, cx - radiusCellsX);
+      const maxX = Math.min(maxIdx, cx + radiusCellsX);
 
       for (let gz = minZ; gz <= maxZ; gz++) {
-        const z = -HALF_WORLD + gz * cellKm;
+        const z = -HALF_WORLD_Z + gz * cellZKm;
         const dz = z - pt.zKm;
         for (let gx = minX; gx <= maxX; gx++) {
-          const x = -HALF_WORLD + gx * cellKm;
+          const x = -HALF_WORLD_X + gx * cellXKm;
           const dx = x - pt.xKm;
           const dSq = dx * dx + dz * dz;
           if (dSq > radiusKm * radiusKm) continue;
-          const w = Math.exp(-dSq / (2 * sigmaSq)) / (0.35 + dSq * 0.25);
+          const w = Math.exp(-dSq / (2 * sigmaSq)) / (0.35 + dSq * 0.12);
           const idx = gz * DEPOSIT_GRID_RES + gx;
           grid[idx] += pt.kgM2 * w;
           weightSum[idx] += w;
@@ -112,7 +130,6 @@ function gridPointsToDepositArray(points: DepositPoint[]): {
     let maxDeposit = 0;
     for (let i = 0; i < grid.length; i++) {
       if (weightSum[i] > 1e-5) {
-        // Taper smoothly toward 0 at very low total weight edges
         const edgeFade = Math.min(1, weightSum[i] * 8);
         grid[i] = (grid[i] / weightSum[i]) * edgeFade;
         if (grid[i] > maxDeposit) maxDeposit = grid[i];
@@ -124,8 +141,8 @@ function gridPointsToDepositArray(points: DepositPoint[]): {
   // Dense gridded table (e.g. Tephra2 / Tephra4D grid or exported CSV) -> local bilinear splat
   const weightSum = new Float32Array(DEPOSIT_GRID_RES * DEPOSIT_GRID_RES);
   for (const pt of inBounds) {
-    const fx = ((pt.xKm + HALF_WORLD) / WORLD_SIZE_KM) * (DEPOSIT_GRID_RES - 1);
-    const fz = ((pt.zKm + HALF_WORLD) / WORLD_SIZE_KM) * (DEPOSIT_GRID_RES - 1);
+    const fx = ((pt.xKm + HALF_WORLD_X) / WORLD_WIDTH_KM) * maxIdx;
+    const fz = ((pt.zKm + HALF_WORLD_Z) / WORLD_HEIGHT_KM) * maxIdx;
     const x0 = Math.floor(fx);
     const z0 = Math.floor(fz);
     const tx = fx - x0;
@@ -216,7 +233,7 @@ function parseAsciiGrid(
       const colX = xll + c * cellsize;
       const [xKm, zKm] = isGeographic
         ? latLonToWorldKm(rowY, colX, preset)
-        : [colX, -rowY];
+        : [preset.ventXKm + colX, preset.ventZKm - rowY];
       points.push({ xKm, zKm, kgM2: val * scale });
     }
   }
@@ -354,7 +371,9 @@ function parseGeoJson(
   }
 
   if (polygons.length > 0) {
-    const cellKm = WORLD_SIZE_KM / (DEPOSIT_GRID_RES - 1);
+    const maxIdx = DEPOSIT_GRID_RES - 1;
+    const cellXKm = WORLD_WIDTH_KM / maxIdx;
+    const cellZKm = WORLD_HEIGHT_KM / maxIdx;
     for (const poly of polygons) {
       let minX = Infinity;
       let maxX = -Infinity;
@@ -367,15 +386,15 @@ function parseGeoJson(
         if (z > maxZ) maxZ = z;
       }
 
-      const gx0 = Math.max(0, Math.floor(((minX + HALF_WORLD) / WORLD_SIZE_KM) * (DEPOSIT_GRID_RES - 1)));
-      const gx1 = Math.min(DEPOSIT_GRID_RES - 1, Math.ceil(((maxX + HALF_WORLD) / WORLD_SIZE_KM) * (DEPOSIT_GRID_RES - 1)));
-      const gz0 = Math.max(0, Math.floor(((minZ + HALF_WORLD) / WORLD_SIZE_KM) * (DEPOSIT_GRID_RES - 1)));
-      const gz1 = Math.min(DEPOSIT_GRID_RES - 1, Math.ceil(((maxZ + HALF_WORLD) / WORLD_SIZE_KM) * (DEPOSIT_GRID_RES - 1)));
+      const gx0 = Math.max(0, Math.floor(((minX + HALF_WORLD_X) / WORLD_WIDTH_KM) * maxIdx));
+      const gx1 = Math.min(maxIdx, Math.ceil(((maxX + HALF_WORLD_X) / WORLD_WIDTH_KM) * maxIdx));
+      const gz0 = Math.max(0, Math.floor(((minZ + HALF_WORLD_Z) / WORLD_HEIGHT_KM) * maxIdx));
+      const gz1 = Math.min(maxIdx, Math.ceil(((maxZ + HALF_WORLD_Z) / WORLD_HEIGHT_KM) * maxIdx));
 
       for (let gz = gz0; gz <= gz1; gz++) {
-        const z = -HALF_WORLD + gz * cellKm;
+        const z = -HALF_WORLD_Z + gz * cellZKm;
         for (let gx = gx0; gx <= gx1; gx++) {
-          const x = -HALF_WORLD + gx * cellKm;
+          const x = -HALF_WORLD_X + gx * cellXKm;
           if (pointInRing(x, z, poly.ring)) {
             const idx = gz * DEPOSIT_GRID_RES + gx;
             if (poly.kgM2 > grid[idx]) {
@@ -464,8 +483,6 @@ function parseDelimitedTable(
       valHint = firstTokens[valIdx];
     }
   } else {
-    // Headerless Tephra2/Tephra4D style:
-    // 3 cols -> col0 col1 val | 4+ cols -> col0 col1 elev val
     valIdx = firstTokens.length >= 4 ? 3 : 2;
   }
 
@@ -518,8 +535,9 @@ function parseDelimitedTable(
     } else if (mode === 'lonlat') {
       [xKm, zKm] = latLonToWorldKm(r[1], r[0], preset);
     } else {
-      xKm = r[xIdx];
-      zKm = r[zIdx];
+      // Vent-relative local km coordinates -> offset onto active volcano's true full-GEBCO position
+      xKm = preset.ventXKm + r[xIdx];
+      zKm = preset.ventZKm + r[zIdx];
     }
 
     points.push({ xKm, zKm, kgM2: rawVal * scale });
@@ -555,21 +573,24 @@ export async function parseDepositFile(
 }
 
 /**
- * Exports the current deposit grid as a georeferenced CSV ready for GIS or re-import.
+ * Exports the ENTIRE full-GEBCO deposit grid as a georeferenced CSV ready for GIS or re-import
+ * (always captures the full regional domain regardless of 3D viewport render distance).
  */
 export function exportDepositGridToCsv(
   depositGrid: Float32Array,
   preset: VolcanoPreset
 ): string {
-  const cellKm = WORLD_SIZE_KM / (DEPOSIT_GRID_RES - 1);
+  const maxIdx = DEPOSIT_GRID_RES - 1;
+  const cellXKm = WORLD_WIDTH_KM / maxIdx;
+  const cellZKm = WORLD_HEIGHT_KM / maxIdx;
   const lines = ['lat,lon,x_km,z_km,mass_kg_m2,thickness_cm'];
 
   for (let gz = 0; gz < DEPOSIT_GRID_RES; gz++) {
-    const zKm = -HALF_WORLD + gz * cellKm;
+    const zKm = -HALF_WORLD_Z + gz * cellZKm;
     for (let gx = 0; gx < DEPOSIT_GRID_RES; gx++) {
       const kgM2 = depositGrid[gz * DEPOSIT_GRID_RES + gx];
       if (kgM2 < 0.05) continue;
-      const xKm = -HALF_WORLD + gx * cellKm;
+      const xKm = -HALF_WORLD_X + gx * cellXKm;
       const [lat, lon] = worldKmToLatLon(xKm, zKm, preset);
       lines.push(
         `${lat.toFixed(5)},${lon.toFixed(5)},${xKm.toFixed(2)},${zKm.toFixed(2)},${kgM2.toFixed(2)},${(kgM2 / 10).toFixed(3)}`

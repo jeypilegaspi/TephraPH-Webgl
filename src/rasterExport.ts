@@ -1,16 +1,23 @@
 import * as THREE from 'three';
 import {
   DEPOSIT_GRID_RES,
+  GEBCO_LAT_MAX,
+  GEBCO_LAT_MIN,
+  GEBCO_LON_MAX,
+  GEBCO_LON_MIN,
   SimulationParams,
   SimulationStats,
   VolcanoPreset,
-  WORLD_SIZE_KM,
+  WORLD_HEIGHT_KM,
+  WORLD_WIDTH_KM,
 } from './types';
+import { PHILIPPINE_VOLCANO_PRESETS } from './presets';
 import { VolcanicTerrain } from './terrain';
 import { CONTOUR_LEVELS, sampleDepositGrid } from './contours';
-import { worldKmToLatLon } from './depositImport';
+import { latLonToWorldKm } from './depositImport';
 
-const HALF_WORLD = WORLD_SIZE_KM * 0.5;
+const HALF_WORLD_X = WORLD_WIDTH_KM * 0.5;
+const HALF_WORLD_Z = WORLD_HEIGHT_KM * 0.5;
 
 function compassDir(deg: number): string {
   const dirs = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
@@ -32,13 +39,19 @@ function buildCoreVariablesCaption(
   importedName: string | null
 ): string {
   if (importedName) {
-    return `Imported Deposit (${importedName}) · Wind ${Math.round(params.windSpeedMs)} m/s ${Math.round(params.windDirectionDeg)}° ${compassDir(params.windDirectionDeg)}`;
+    return `Imported Deposit (${importedName}) · Full GEBCO 0°–25°N, 110°–134°E · Wind ${Math.round(params.windSpeedMs)} m/s ${Math.round(params.windDirectionDeg)}° ${compassDir(params.windDirectionDeg)}`;
   }
   const colText = stats.isCollapsing
     ? `PDC Collapse (${stats.solvedTopKmASL.toFixed(1)} km)`
     : `${stats.solvedTopKmASL.toFixed(1)} km ASL (LNB ${stats.solvedLnbKmASL.toFixed(1)} km)`;
   const shearSign = params.windShearDeg > 0 ? '+' : '';
-  return `Column: ${colText}  ·  Wind: ${Math.round(params.windSpeedMs)} m/s ${Math.round(params.windDirectionDeg)}° ${compassDir(params.windDirectionDeg)} (Shear ${shearSign}${Math.round(params.windShearDeg)}°)  ·  MER: ${formatMerCompact(params.massEruptionRate)}  ·  T+${simTimeText}`;
+  const windTag =
+    params.wrfWindMode === 'wrf-netcdf'
+      ? 'WRF NetCDF'
+      : params.wrfWindMode === 'wrf-physics'
+        ? `WRF-ARW (${params.wrfPblStability})`
+        : '1D Jet';
+  return `Col: ${colText} · ${windTag} ${Math.round(params.windSpeedMs)} m/s ${Math.round(params.windDirectionDeg)}° ${compassDir(params.windDirectionDeg)} (${shearSign}${Math.round(params.windShearDeg)}°) · MER ${formatMerCompact(params.massEruptionRate)} · T+${simTimeText}`;
 }
 
 function downloadCanvasAsPng(canvas: HTMLCanvasElement, filename: string): void {
@@ -103,7 +116,7 @@ function drawFooterBar(
 
   const padX = Math.round(width * 0.025);
   const titleSize = Math.max(16, Math.round(barHeight * 0.24));
-  const subSize = Math.max(12, Math.round(barHeight * 0.16));
+  const subSize = Math.max(11, Math.round(barHeight * 0.145));
 
   // Left: Brand + Volcano info
   ctx.fillStyle = '#f97316';
@@ -118,10 +131,10 @@ function drawFooterBar(
 
   ctx.fillStyle = '#94a3b8';
   ctx.font = `500 ${subSize}px Inter, Segoe UI, system-ui, sans-serif`;
-  ctx.fillText(subtitle, padX, yTop + barHeight * 0.54);
+  ctx.fillText(subtitle, padX, yTop + barHeight * 0.56);
 
   // Right: Isopach color bar legend
-  const legW = Math.min(340, Math.round(width * 0.28));
+  const legW = Math.min(320, Math.round(width * 0.26));
   const legX = width - padX - legW;
   const legY = yTop + barHeight * 0.44;
   const legH = Math.max(10, Math.round(barHeight * 0.13));
@@ -169,7 +182,6 @@ export function export3DPhotoPng(
   simTimeText: string,
   importedName: string | null
 ): void {
-  // Force an immediate fresh WebGL render so the drawing buffer is populated
   renderer.render(scene, camera);
   const srcCanvas = renderer.domElement;
 
@@ -215,10 +227,10 @@ const MS_EDGE_TABLE: Record<number, Array<[number, number]>> = {
 };
 
 /**
- * Builds a publication-ready 1024x1136 top-down cartographic raster canvas combining:
- * - GEBCO 15" shaded hillshade topography & bathymetry
- * - Tephra isopach deposit heatmap + Marching Squares contour lines with labels
- * - Lat/Lon bounds, range rings, Philippine town markers, North arrow, scale bar & legend
+ * Builds a publication-ready full-GEBCO (0°N–25°N, 110°E–134°E) top-down cartographic raster canvas
+ * combining shaded hillshade topography & bathymetry, full-region tephra isopach heatmap + contours,
+ * 5° lat/lon graticule, vent-centered range rings, all 6 Philippine volcanoes, North arrow, scale bar & legend.
+ * ALWAYS captures the ENTIRE GEBCO region regardless of 3D viewport render distance.
  */
 export function buildTopDownRasterMapCanvas(
   terrain: VolcanicTerrain,
@@ -229,54 +241,55 @@ export function buildTopDownRasterMapCanvas(
   simTimeText: string,
   importedName: string | null
 ): HTMLCanvasElement {
-  const mapSize = 1024;
-  const footerH = 112;
+  const mapW = 1024;
+  const mapH = Math.round(mapW * (WORLD_HEIGHT_KM / WORLD_WIDTH_KM)); // ~1093 px (1:1 isotropic km)
+  const footerH = 114;
 
   const out = document.createElement('canvas');
-  out.width = mapSize;
-  out.height = mapSize + footerH;
+  out.width = mapW;
+  out.height = mapH + footerH;
   const ctx = out.getContext('2d')!;
 
-  // 1. Render GEBCO hillshade topography + bathymetry + tephra heatmap pixel-by-pixel
-  const img = ctx.createImageData(mapSize, mapSize);
+  // 1. Render full-range GEBCO hillshade topography + bathymetry + tephra heatmap
+  const img = ctx.createImageData(mapW, mapH);
   const data = img.data;
-  const waterM = preset.id === 'taal' ? 4 : 0;
-  const stepKm = WORLD_SIZE_KM / (mapSize - 1);
+  const stepXKm = WORLD_WIDTH_KM / (mapW - 1);
+  const stepZKm = WORLD_HEIGHT_KM / (mapH - 1);
+  const dh = 2.2;
 
   // NW hillshade sun direction (azimuth 315°, elevation 45°)
   const sunX = -0.5;
   const sunZ = -0.5;
   const sunY = 0.7071;
 
-  for (let py = 0; py < mapSize; py++) {
-    const zKm = -HALF_WORLD + py * stepKm;
-    for (let px = 0; px < mapSize; px++) {
-      const xKm = -HALF_WORLD + px * stepKm;
+  for (let py = 0; py < mapH; py++) {
+    const zKm = -HALF_WORLD_Z + py * stepZKm;
+    for (let px = 0; px < mapW; px++) {
+      const xKm = -HALF_WORLD_X + px * stepXKm;
       const elevM = terrain.sampleElevationMeters(xKm, zKm);
 
-      // Finite-difference slope for crisp cartographic hillshade
-      const eR = terrain.sampleElevationMeters(xKm + 0.45, zKm);
-      const eL = terrain.sampleElevationMeters(xKm - 0.45, zKm);
-      const eD = terrain.sampleElevationMeters(xKm, zKm + 0.45);
-      const eU = terrain.sampleElevationMeters(xKm, zKm - 0.45);
-      const dzdx = ((eR - eL) / 900.0) * 3.0;
-      const dzdz = ((eD - eU) / 900.0) * 3.0;
+      const eR = terrain.sampleElevationMeters(xKm + dh, zKm);
+      const eL = terrain.sampleElevationMeters(xKm - dh, zKm);
+      const eD = terrain.sampleElevationMeters(xKm, zKm + dh);
+      const eU = terrain.sampleElevationMeters(xKm, zKm - dh);
+      const dzdx = ((eR - eL) / (2 * dh * 1000)) * 4.5;
+      const dzdz = ((eD - eU) / (2 * dh * 1000)) * 4.5;
 
       const invLen = 1 / Math.sqrt(dzdx * dzdx + dzdz * dzdz + 1);
       const nx = -dzdx * invLen;
       const ny = invLen;
       const nz = -dzdz * invLen;
-      const shade = THREE.MathUtils.clamp(0.42 + 0.78 * (nx * sunX + ny * sunY + nz * sunZ), 0.35, 1.25);
+      const shade = THREE.MathUtils.clamp(0.45 + 0.75 * (nx * sunX + ny * sunY + nz * sunZ), 0.35, 1.25);
 
       let r: number;
       let g: number;
       let b: number;
 
-      if (elevM <= waterM) {
-        const depthT = THREE.MathUtils.clamp(-elevM / 1800, 0, 1);
-        r = THREE.MathUtils.lerp(18, 7, depthT);
-        g = THREE.MathUtils.lerp(66, 23, depthT);
-        b = THREE.MathUtils.lerp(96, 44, depthT);
+      if (elevM <= 0) {
+        const depthT = THREE.MathUtils.clamp(-elevM / 4500, 0, 1);
+        r = THREE.MathUtils.lerp(20, 6, depthT);
+        g = THREE.MathUtils.lerp(68, 20, depthT);
+        b = THREE.MathUtils.lerp(100, 40, depthT);
       } else {
         if (elevM < 50) {
           r = 38;
@@ -304,7 +317,7 @@ export function buildTopDownRasterMapCanvas(
         b = Math.min(255, b * shade);
       }
 
-      // Blend tephra isopach heatmap
+      // Blend full-GEBCO tephra isopach heatmap
       const load = sampleDepositGrid(depositGrid, xKm, zKm);
       if (load >= 0.12) {
         const [dr, dg, db, da] = depositToRgbAlpha(load);
@@ -313,7 +326,7 @@ export function buildTopDownRasterMapCanvas(
         b = b * (1 - da) + db * da;
       }
 
-      const off = (py * mapSize + px) * 4;
+      const off = (py * mapW + px) * 4;
       data[off] = Math.round(r);
       data[off + 1] = Math.round(g);
       data[off + 2] = Math.round(b);
@@ -323,51 +336,55 @@ export function buildTopDownRasterMapCanvas(
   ctx.putImageData(img, 0, 0);
 
   const kmToPx = (xKm: number, zKm: number): [number, number] => [
-    ((xKm + HALF_WORLD) / WORLD_SIZE_KM) * mapSize,
-    ((zKm + HALF_WORLD) / WORLD_SIZE_KM) * mapSize,
+    ((xKm + HALF_WORLD_X) / WORLD_WIDTH_KM) * mapW,
+    ((zKm + HALF_WORLD_Z) / WORLD_HEIGHT_KM) * mapH,
   ];
+  const pxPerKm = mapW / WORLD_WIDTH_KM;
 
-  // 2. Subtle Lat/Lon graticule & edge ticks
-  const [latNorth, lonWest] = worldKmToLatLon(-HALF_WORLD, -HALF_WORLD, preset);
-  const [latSouth, lonEast] = worldKmToLatLon(HALF_WORLD, HALF_WORLD, preset);
-
-  ctx.strokeStyle = 'rgba(148, 163, 184, 0.2)';
+  // 2. 5-degree Lat/Lon graticule across full GEBCO bounds (0°N–25°N, 110°E–134°E)
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.22)';
   ctx.lineWidth = 1;
   ctx.font = '600 11px Inter, Segoe UI, system-ui, sans-serif';
   ctx.fillStyle = 'rgba(226, 232, 240, 0.85)';
 
-  for (let i = 1; i <= 3; i++) {
-    const pos = (mapSize * i) / 4;
+  for (let lon = Math.ceil(GEBCO_LON_MIN / 5) * 5; lon < GEBCO_LON_MAX; lon += 5) {
+    const [wx] = latLonToWorldKm(12.5, lon, preset);
+    const [px] = kmToPx(wx, 0);
     ctx.beginPath();
-    ctx.moveTo(pos, 0);
-    ctx.lineTo(pos, mapSize);
-    ctx.moveTo(0, pos);
-    ctx.lineTo(mapSize, pos);
+    ctx.moveTo(px, 0);
+    ctx.lineTo(px, mapH);
     ctx.stroke();
-
-    const lon = lonWest + ((lonEast - lonWest) * i) / 4;
-    const lat = latNorth + ((latSouth - latNorth) * i) / 4;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
-    ctx.fillText(`${lon.toFixed(2)}°E`, pos, 6);
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(`${lat.toFixed(2)}°N`, 8, pos);
+    ctx.fillText(`${lon}°E`, px, 6);
   }
 
-  // 3. Range rings (15, 30, 50 km)
-  const [cx, cy] = kmToPx(0, 0);
-  const pxPerKm = mapSize / WORLD_SIZE_KM;
+  for (let lat = Math.ceil(GEBCO_LAT_MIN / 5) * 5; lat < GEBCO_LAT_MAX; lat += 5) {
+    if (lat === 0) continue;
+    const [, wz] = latLonToWorldKm(lat, 122.0, preset);
+    const [, py] = kmToPx(0, wz);
+    ctx.beginPath();
+    ctx.moveTo(0, py);
+    ctx.lineTo(mapW, py);
+    ctx.stroke();
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(`${lat}°N`, 8, py);
+  }
+
+  // 3. Range rings centered on active volcano vent (100, 250, 500 km)
+  const [ventX, ventZ] = terrain.getVentWorldXZ();
+  const [cx, cy] = kmToPx(ventX, ventZ);
   ctx.save();
   ctx.setLineDash([5, 5]);
   ctx.strokeStyle = 'rgba(226, 232, 240, 0.34)';
   ctx.lineWidth = 1;
-  for (const rKm of [15, 30, 50]) {
+  for (const rKm of [100, 250, 500]) {
     const rPx = rKm * pxPerKm;
     ctx.beginPath();
     ctx.arc(cx, cy, rPx, 0, Math.PI * 2);
     ctx.stroke();
-    ctx.fillStyle = 'rgba(226, 232, 240, 0.65)';
+    ctx.fillStyle = 'rgba(226, 232, 240, 0.68)';
     ctx.font = '500 10px Inter, Segoe UI, system-ui, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'bottom';
@@ -375,9 +392,10 @@ export function buildTopDownRasterMapCanvas(
   }
   ctx.restore();
 
-  // 4. Crisp 2D Marching Squares Isopach Contour Lines + Labels
+  // 4. Crisp 2D Marching Squares Isopach Contour Lines + Labels across full GEBCO grid
   const n = DEPOSIT_GRID_RES;
-  const cellKm = WORLD_SIZE_KM / (n - 1);
+  const cellXKm = WORLD_WIDTH_KM / (n - 1);
+  const cellZKm = WORLD_HEIGHT_KM / (n - 1);
 
   const interpEdge = (
     edge: number,
@@ -389,19 +407,19 @@ export function buildTopDownRasterMapCanvas(
     v01: number,
     thr: number
   ): [number, number] => {
-    const x0 = -HALF_WORLD + gx * cellKm;
-    const z0 = -HALF_WORLD + gz * cellKm;
+    const x0 = -HALF_WORLD_X + gx * cellXKm;
+    const z0 = -HALF_WORLD_Z + gz * cellZKm;
     const frac = (a: number, b: number) =>
       Math.abs(b - a) < 1e-6 ? 0.5 : THREE.MathUtils.clamp((thr - a) / (b - a), 0, 1);
     switch (edge) {
       case 0:
-        return [x0 + frac(v00, v10) * cellKm, z0];
+        return [x0 + frac(v00, v10) * cellXKm, z0];
       case 1:
-        return [x0 + cellKm, z0 + frac(v10, v11) * cellKm];
+        return [x0 + cellXKm, z0 + frac(v10, v11) * cellZKm];
       case 2:
-        return [x0 + frac(v01, v11) * cellKm, z0 + cellKm];
+        return [x0 + frac(v01, v11) * cellXKm, z0 + cellZKm];
       default:
-        return [x0, z0 + frac(v00, v01) * cellKm];
+        return [x0, z0 + frac(v00, v01) * cellZKm];
     }
   };
 
@@ -412,8 +430,8 @@ export function buildTopDownRasterMapCanvas(
     ctx.lineWidth = 1.6;
     ctx.beginPath();
 
-    let bestX = 0;
-    let bestZ = 0;
+    let bestX = ventX;
+    let bestZ = ventZ;
     let bestDistSq = -1;
 
     for (let gz = 0; gz < n - 1; gz++) {
@@ -442,7 +460,9 @@ export function buildTopDownRasterMapCanvas(
           ctx.moveTo(pax, pay);
           ctx.lineTo(pbx, pby);
 
-          const dSq = ax * ax + az * az;
+          const dx = ax - ventX;
+          const dz = az - ventZ;
+          const dSq = dx * dx + dz * dz;
           if (dSq > bestDistSq) {
             bestDistSq = dSq;
             bestX = ax;
@@ -453,7 +473,7 @@ export function buildTopDownRasterMapCanvas(
     }
     ctx.stroke();
 
-    if (bestDistSq > 4) {
+    if (bestDistSq > 16) {
       const [lx, ly] = kmToPx(bestX, bestZ);
       const shortLbl = thr >= 10 ? `${thr / 10} cm` : `${thr} mm`;
       ctx.font = '700 11px Inter, Segoe UI, system-ui, sans-serif';
@@ -467,7 +487,32 @@ export function buildTopDownRasterMapCanvas(
     }
   }
 
-  // 5. Volcano summit vent triangle
+  // 5. All 6 Philippine volcano markers across the archipelago (active highlighted in red)
+  for (const vp of PHILIPPINE_VOLCANO_PRESETS) {
+    if (vp.id === preset.id) continue;
+    const [vxPx, vyPx] = kmToPx(vp.ventXKm, vp.ventZKm);
+    ctx.fillStyle = '#fb923c';
+    ctx.strokeStyle = '#070d19';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(vxPx, vyPx - 5);
+    ctx.lineTo(vxPx + 4.5, vyPx + 4);
+    ctx.lineTo(vxPx - 4.5, vyPx + 4);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.font = '600 10px Inter, Segoe UI, system-ui, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = 'rgba(7, 13, 25, 0.9)';
+    ctx.strokeText(vp.name.replace('Mount ', ''), vxPx + 7, vyPx);
+    ctx.fillStyle = '#fed7aa';
+    ctx.fillText(vp.name.replace('Mount ', ''), vxPx + 7, vyPx);
+  }
+
+  // Active volcano summit triangle + label
   ctx.fillStyle = '#ef4444';
   ctx.strokeStyle = '#ffffff';
   ctx.lineWidth = 2;
@@ -479,29 +524,17 @@ export function buildTopDownRasterMapCanvas(
   ctx.fill();
   ctx.stroke();
 
-  // 6. Philippine town / landmark pins & haloed labels
-  ctx.font = '600 12px Inter, Segoe UI, system-ui, sans-serif';
+  ctx.font = '700 12px Inter, Segoe UI, system-ui, sans-serif';
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
-  for (const lm of preset.landmarks) {
-    const [px, py] = kmToPx(lm.xKm, lm.zKm);
-    ctx.fillStyle = '#38bdf8';
-    ctx.strokeStyle = '#070d19';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.arc(px, py, 4, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
+  ctx.lineWidth = 3.5;
+  ctx.strokeStyle = 'rgba(7, 13, 25, 0.95)';
+  ctx.strokeText(preset.name, cx + 10, cy - 2);
+  ctx.fillStyle = '#ffffff';
+  ctx.fillText(preset.name, cx + 10, cy - 2);
 
-    ctx.lineWidth = 3.5;
-    ctx.strokeStyle = 'rgba(7, 13, 25, 0.9)';
-    ctx.strokeText(lm.name, px + 7, py);
-    ctx.fillStyle = '#f8fafc';
-    ctx.fillText(lm.name, px + 7, py);
-  }
-
-  // 7. North Arrow (top-right)
-  const naX = mapSize - 38;
+  // 6. North Arrow (top-right)
+  const naX = mapW - 38;
   const naY = 44;
   ctx.fillStyle = 'rgba(7, 13, 25, 0.78)';
   ctx.strokeStyle = 'rgba(148, 163, 184, 0.4)';
@@ -526,10 +559,10 @@ export function buildTopDownRasterMapCanvas(
   ctx.textBaseline = 'top';
   ctx.fillText('N', naX, naY + 5);
 
-  // 8. 20 km Scale Bar (bottom-left of map)
-  const sbW = 20 * pxPerKm;
+  // 7. 400 km Scale Bar (bottom-left of map)
+  const sbW = 400 * pxPerKm;
   const sbX = 24;
-  const sbY = mapSize - 28;
+  const sbY = mapH - 28;
   ctx.fillStyle = 'rgba(7, 13, 25, 0.8)';
   ctx.beginPath();
   ctx.roundRect(sbX - 10, sbY - 22, sbW + 20, 34, 6);
@@ -546,14 +579,13 @@ export function buildTopDownRasterMapCanvas(
   ctx.textBaseline = 'bottom';
   ctx.fillText('0', sbX, sbY - 4);
   ctx.textAlign = 'center';
-  ctx.fillText('10 km', sbX + sbW / 2, sbY - 4);
+  ctx.fillText('200 km', sbX + sbW / 2, sbY - 4);
   ctx.textAlign = 'right';
-  ctx.fillText('20 km', sbX + sbW, sbY - 4);
+  ctx.fillText('400 km', sbX + sbW, sbY - 4);
 
-  // 9. Cartographic Footer & Legend (core eruption & wind variables)
+  // 8. Cartographic Footer & Legend
   const subtitle = buildCoreVariablesCaption(params, stats, simTimeText, importedName);
-
-  drawFooterBar(ctx, mapSize, mapSize, footerH, preset, stats, subtitle);
+  drawFooterBar(ctx, mapW, mapH, footerH, preset, stats, subtitle);
   return out;
 }
 

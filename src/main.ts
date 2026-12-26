@@ -10,13 +10,16 @@ import {
   SimulationParams,
   TimeInterpMode,
   VolcanoPreset,
+  WrfPblStability,
+  WrfWindMode,
 } from './types';
 import { PHILIPPINE_VOLCANO_PRESETS, getVolcanoPresetById } from './presets';
-import { GebcoDemStore } from './demLoader';
+import { GebcoDemStore, LoadedDemTile, LoadedFullDem } from './demLoader';
 import { VolcanicTerrain } from './terrain';
 import { Tephra4DSimulation } from './simulation';
 import { IGNIMBRITE_BULK_DENSITY_KGM3 } from './pdcEngine';
-import { WindFieldVisualizer } from './windArrows';
+import { WindFieldVisualizer, wrfWindModel } from './windArrows';
+import { parseWrfWindFile } from './wrfWindModel';
 import { HolographicAltitudeRuler, RulerClampInfo } from './altitudeRuler';
 import { IsopachContourOverlay, sampleDepositGrid } from './contours';
 import {
@@ -34,6 +37,9 @@ import {
 } from './timeSeries';
 import { export3DPhotoPng, exportTopDownRasterMapPng } from './rasterExport';
 import { SimulationVideoRecorder, VideoExportMode, VideoPhase } from './videoExport';
+
+const DEFAULT_RENDER_DISTANCE_KM = 750;
+const FULL_REGION_RENDER_DIST_KM = 3200;
 
 function compassLabel(deg: number): string {
   const dirs = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
@@ -85,9 +91,15 @@ function main(): void {
 
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(0x070d19);
-  scene.fog = new THREE.FogExp2(0x070d19, 0.0042);
+  const horizonFog = new THREE.Fog(
+    0x070d19,
+    DEFAULT_RENDER_DISTANCE_KM * 0.72,
+    DEFAULT_RENDER_DISTANCE_KM * 1.12
+  );
+  scene.fog = horizonFog;
 
-  const camera = new THREE.PerspectiveCamera(48, window.innerWidth / window.innerHeight, 0.2, 460);
+  // Near plane 0.5 provides crisp 24-bit depth precision out to full-archipelago distances (6,500+ km)
+  const camera = new THREE.PerspectiveCamera(48, window.innerWidth / window.innerHeight, 0.5, 6500);
 
   const controls = new OrbitControls(camera, renderer.domElement);
   controls.enableDamping = true;
@@ -96,14 +108,14 @@ function main(): void {
   controls.autoRotateSpeed = 0.15;
   controls.maxPolarAngle = Math.PI * 0.485;
   controls.minDistance = 12;
-  controls.maxDistance = 175;
+  controls.maxDistance = 3600;
 
   // Lighting
-  const hemiLight = new THREE.HemisphereLight(0x88b4e8, 0x1e293b, 0.85);
+  const hemiLight = new THREE.HemisphereLight(0x88b4e8, 0x1e293b, 0.88);
   scene.add(hemiLight);
 
   const sunLight = new THREE.DirectionalLight(0xfff1dc, 1.45);
-  sunLight.position.set(55, 75, 35);
+  sunLight.position.set(600, 950, 400);
   scene.add(sunLight);
 
   const ventLight = new THREE.PointLight(0xff6b2b, 3.2, 26, 1.6);
@@ -163,7 +175,9 @@ function main(): void {
     showAltitudeRuler: true,
     showWireframe: false,
     showLandmarks: true,
+    renderDistanceKm: DEFAULT_RENDER_DISTANCE_KM,
   };
+  let renderDistanceKm = DEFAULT_RENDER_DISTANCE_KM;
   let isRulerClampMode = false;
 
   let isPlaying = false;
@@ -207,7 +221,7 @@ function main(): void {
   const elRateWs = document.getElementById('rate-ws')!;
   const elRateWd = document.getElementById('rate-wd')!;
 
-  // Hover inspector DOM
+  // Buoyancy, PDC, WRF & ADS telemetry DOM
   const toggleCoupledBuoyancy = document.getElementById('toggle-coupled-buoyancy') as HTMLInputElement;
   const elPhysicsTelemetry = document.getElementById('physics-telemetry')!;
   const elPhysLnb = document.getElementById('phys-lnb')!;
@@ -219,6 +233,30 @@ function main(): void {
   const elPdcFill = document.getElementById('pdc-fill')!;
   const elPdcVol = document.getElementById('pdc-vol')!;
 
+  // WRF-ARW 3D wind controls DOM
+  const selectWrfMode = document.getElementById('param-wrf-mode') as HTMLSelectElement;
+  const selectWrfStability = document.getElementById('param-wrf-stability') as HTMLSelectElement;
+  const wrfFileInput = document.getElementById('wrf-file-input') as HTMLInputElement;
+  const btnImportWrf = document.getElementById('btn-import-wrf') as HTMLButtonElement;
+  const btnClearWrf = document.getElementById('btn-clear-wrf') as HTMLButtonElement;
+  const elWrfStatus = document.getElementById('wrf-status')!;
+  const elWrfSource = document.getElementById('wrf-source')!;
+  const elWrfPbl = document.getElementById('wrf-pbl')!;
+  const elWrfFroude = document.getElementById('wrf-froude')!;
+  const elWrfUstar = document.getElementById('wrf-ustar')!;
+
+  const elAdsPeak = document.getElementById('ads-peak')!;
+  const elAdsPackets = document.getElementById('ads-packets')!;
+
+  // Render Distance & Camera HUD DOM
+  const inputRenderDist = document.getElementById('param-render-dist') as HTMLInputElement;
+  const elValRenderDist = document.getElementById('val-render-dist')!;
+  const elRenderChunksInfo = document.getElementById('render-chunks-info')!;
+  const btnFullMapHud = document.getElementById('btn-full-map-hud') as HTMLButtonElement;
+  const btnFocusVolcanoHud = document.getElementById('btn-focus-volcano-hud') as HTMLButtonElement;
+  const btnFullMap = document.getElementById('btn-full-map') as HTMLButtonElement;
+
+  // Hover inspector DOM
   const elHoverBox = document.getElementById('hover-inspector')!;
   const elInspectCoords = document.getElementById('inspect-coords')!;
   const elInspectSource = document.getElementById('inspect-source')!;
@@ -226,6 +264,8 @@ function main(): void {
   const elInspectElev = document.getElementById('inspect-elev')!;
   const elInspectLoad = document.getElementById('inspect-load')!;
   const elInspectThick = document.getElementById('inspect-thick')!;
+  const elInspectAirfallRow = document.getElementById('inspect-airfall-row')!;
+  const elInspectAirfall = document.getElementById('inspect-airfall')!;
   const elInspectPdcRow = document.getElementById('inspect-pdc-row')!;
   const elInspectPdc = document.getElementById('inspect-pdc')!;
   const elInspectHazard = document.getElementById('inspect-hazard')!;
@@ -270,6 +310,53 @@ function main(): void {
     selectPreset.appendChild(opt);
   }
 
+  const getEffectiveCullDistKm = (): number =>
+    renderDistanceKm >= FULL_REGION_RENDER_DIST_KM ? 6500 : renderDistanceKm;
+
+  const applyRenderDistance = (distKm: number): void => {
+    renderDistanceKm = THREE.MathUtils.clamp(distKm, 200, FULL_REGION_RENDER_DIST_KM);
+    display.renderDistanceKm = renderDistanceKm;
+    inputRenderDist.value = String(Math.round(renderDistanceKm));
+
+    if (renderDistanceKm >= FULL_REGION_RENDER_DIST_KM) {
+      elValRenderDist.textContent = 'Full Region (3,200 km)';
+      camera.far = 7500;
+      horizonFog.near = 4400;
+      horizonFog.far = 7400;
+    } else {
+      elValRenderDist.textContent = `${Math.round(renderDistanceKm).toLocaleString()} km`;
+      camera.far = Math.max(1200, renderDistanceKm * 1.65);
+      horizonFog.near = renderDistanceKm * 0.70;
+      horizonFog.far = renderDistanceKm * 1.12;
+    }
+    camera.updateProjectionMatrix();
+    terrain.updateRenderDistance(camera.position, getEffectiveCullDistKm());
+  };
+
+  const focusActiveVolcano = (): void => {
+    camera.position.set(...activePreset.defaultCameraPos);
+    controls.target.set(...activePreset.defaultTarget);
+    controls.update();
+    terrain.updateRenderDistance(camera.position, getEffectiveCullDistKm());
+  };
+
+  const goToFullMapView = (): void => {
+    if (renderDistanceKm < FULL_REGION_RENDER_DIST_KM) {
+      applyRenderDistance(FULL_REGION_RENDER_DIST_KM);
+    }
+    controls.target.set(0, 0, 0);
+    camera.position.set(0, 2350, 920);
+    controls.update();
+    terrain.updateRenderDistance(camera.position, getEffectiveCullDistKm());
+  };
+
+  inputRenderDist.addEventListener('input', () => {
+    applyRenderDistance(parseFloat(inputRenderDist.value));
+  });
+  btnFullMap.addEventListener('click', goToFullMapView);
+  btnFullMapHud.addEventListener('click', goToFullMapView);
+  btnFocusVolcanoHud.addEventListener('click', focusActiveVolcano);
+
   const getActiveDepositGrid = (): Float32Array =>
     importedDeposit ? importedDeposit.grid : simulation.depositGrid;
 
@@ -277,7 +364,7 @@ function main(): void {
     const grid = getActiveDepositGrid();
     terrain.updateIsopachTexture(grid);
     if (rebuildContours) {
-      contours.update(grid, (x, z) => terrain.sampleSurfaceY(x, z));
+      contours.update(grid, (x, z) => terrain.sampleSurfaceY(x, z), terrain.getVentWorldXZ());
     }
   };
 
@@ -321,7 +408,6 @@ function main(): void {
     const h = sparklineCanvas.height;
     ctx.clearRect(0, 0, w, h);
 
-    // Subtle horizontal grid
     ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
     ctx.lineWidth = 1;
     for (let i = 1; i <= 2; i++) {
@@ -373,7 +459,6 @@ function main(): void {
       drawCurve(pdcVals, maxPdc, '#ef4444');
     }
 
-    // Eruption end vertical dashed marker
     const cutX = (Math.min(durations.eruptionDurationMin, simMax) / simMax) * w;
     ctx.save();
     ctx.setLineDash([3, 3]);
@@ -385,7 +470,6 @@ function main(): void {
     ctx.stroke();
     ctx.restore();
 
-    // Current playhead vertical line
     const playX = (Math.min(currentMin, simMax) / simMax) * w;
     ctx.strokeStyle = '#f8fafc';
     ctx.lineWidth = 1.5;
@@ -433,7 +517,6 @@ function main(): void {
     (v) => `${v.toFixed(1)} km`,
     (v) => {
       baseParams.columnHeightKm = v;
-      // Dragging column height directly switches to manual override cleanly
       if (baseParams.coupledBuoyancy) {
         baseParams.coupledBuoyancy = false;
         toggleCoupledBuoyancy.checked = false;
@@ -441,7 +524,6 @@ function main(): void {
       if (!isPlaying) simulation.refreshPlumePreview(resolveStateAt);
     }
   );
-  // Logarithmic slider (log10 kg/s from 5.3 to 9.2 -> 2e5 to 1.6e9 kg/s)
   const merInput = document.getElementById('param-mer') as HTMLInputElement;
   const merLabel = document.getElementById('val-mer')!;
   const rangeMer = {
@@ -521,6 +603,77 @@ function main(): void {
     simulation.pdcEngine.points.visible = baseParams.pdcEngineEnabled && !importedDeposit;
     if (!isPlaying) simulation.refreshPlumePreview(resolveStateAt);
   });
+
+  // WRF-ARW 3D Wind Model Controls
+  selectWrfMode.addEventListener('change', () => {
+    const nextMode = selectWrfMode.value as WrfWindMode;
+    baseParams.wrfWindMode = nextMode;
+    if (nextMode === 'wrf-netcdf' && !wrfWindModel.getLoadedWrfGrid()) {
+      elWrfStatus.className = 'import-status';
+      elWrfStatus.textContent =
+        'No wrfout loaded yet — falling back to WRF-ARW 3D Physics until you load a .nc / .wrfwind.json file.';
+    } else if (nextMode === 'simple-1d') {
+      elWrfStatus.className = 'import-status';
+      elWrfStatus.textContent = 'Simple 1D tropical jet + linear shear comparison mode active.';
+    } else if (nextMode === 'wrf-physics') {
+      elWrfStatus.className = 'import-status';
+      elWrfStatus.textContent =
+        'WRF-ARW 3D PBL + Orography active · Drop wrfout_d01*.nc or .wrfwind.json to load.';
+    }
+    if (!isPlaying) simulation.refreshPlumePreview(resolveStateAt);
+  });
+
+  selectWrfStability.addEventListener('change', () => {
+    baseParams.wrfPblStability = selectWrfStability.value as WrfPblStability;
+    if (!isPlaying) simulation.refreshPlumePreview(resolveStateAt);
+  });
+
+  const handleImportWrfFile = async (file: File): Promise<void> => {
+    try {
+      elWrfStatus.className = 'import-status';
+      elWrfStatus.textContent = `Parsing WRF wind field ${file.name}…`;
+      const grid = await parseWrfWindFile(file, activePreset);
+      wrfWindModel.setLoadedWrfGrid(grid);
+
+      baseParams.wrfWindMode = 'wrf-netcdf';
+      selectWrfMode.value = 'wrf-netcdf';
+      btnClearWrf.classList.remove('hidden');
+      elWrfStatus.className = 'import-status active';
+      elWrfStatus.textContent = `WRF Active: ${grid.fileName} (${grid.nx}×${grid.ny}×${grid.nz}, ${grid.nt} frames · ${grid.startTimestamp})`;
+
+      if (!isPlaying) simulation.refreshPlumePreview(resolveStateAt);
+    } catch (err) {
+      elWrfStatus.className = 'import-status error';
+      elWrfStatus.textContent =
+        err instanceof Error ? err.message : 'Failed to parse WRF NetCDF / JSON wind file.';
+    }
+  };
+
+  const clearLoadedWrf = (): void => {
+    wrfWindModel.setLoadedWrfGrid(null);
+    btnClearWrf.classList.add('hidden');
+    if (baseParams.wrfWindMode === 'wrf-netcdf') {
+      baseParams.wrfWindMode = 'wrf-physics';
+      selectWrfMode.value = 'wrf-physics';
+    }
+    elWrfStatus.className = 'import-status';
+    elWrfStatus.textContent =
+      'WRF-ARW 3D PBL + Orography active · Drop wrfout_d01*.nc or .wrfwind.json to load.';
+    if (!isPlaying) simulation.refreshPlumePreview(resolveStateAt);
+  };
+
+  btnImportWrf.addEventListener('click', () => {
+    wrfFileInput.value = '';
+    wrfFileInput.click();
+  });
+
+  wrfFileInput.addEventListener('change', () => {
+    const f = wrfFileInput.files?.[0];
+    if (f) void handleImportWrfFile(f);
+  });
+
+  btnClearWrf.addEventListener('click', clearLoadedWrf);
+
   const rangeWindSpeed = bindRange(
     'param-wind-speed',
     'val-wind-speed',
@@ -556,6 +709,22 @@ function main(): void {
       baseParams.eddyDiffusivityM2S = v;
     }
   );
+  const rangeSuzukiA = bindRange(
+    'param-suzuki-a',
+    'val-suzuki-a',
+    (v) => v.toFixed(1),
+    (v) => {
+      baseParams.adsSuzukiA = v;
+    }
+  );
+  const rangeFtt = bindRange(
+    'param-ftt',
+    'val-ftt',
+    (v) => `${Math.round(v).toLocaleString()} s`,
+    (v) => {
+      baseParams.adsFallTimeThresholdSec = v;
+    }
+  );
 
   toggleCoupledBuoyancy.addEventListener('change', () => {
     baseParams.coupledBuoyancy = toggleCoupledBuoyancy.checked;
@@ -568,11 +737,16 @@ function main(): void {
     (v) => `${v.toFixed(1)}×`,
     (v) => {
       terrain.setVerticalExaggeration(v);
+      terrain.updateRenderDistance(camera.position, getEffectiveCullDistKm());
       simulation.syncTerrain();
       altitudeRuler.rebuildScale(terrain);
       const ventPos = terrain.getVentPosition();
       ventLight.position.set(ventPos.x, ventPos.y + 1.4, ventPos.z);
-      contours.update(getActiveDepositGrid(), (x, z) => terrain.sampleSurfaceY(x, z));
+      contours.update(
+        getActiveDepositGrid(),
+        (x, z) => terrain.sampleSurfaceY(x, z),
+        terrain.getVentWorldXZ()
+      );
     }
   );
 
@@ -615,7 +789,6 @@ function main(): void {
     elTimeSeriesStatus.textContent =
       'Manual mode · Load CSV/JSON with timestamps, MER, height, wind & d/dt rates.';
 
-    // Restore manual baseParams onto slider displays
     rangeColumnHeight.displayOnly(baseParams.columnHeightKm);
     rangeMer.displayOnly(baseParams.massEruptionRate);
     rangeMagmaTemp.displayOnly(baseParams.magmaTempC);
@@ -628,6 +801,8 @@ function main(): void {
     rangeWindDir.displayOnly(baseParams.windDirectionDeg);
     rangeWindShear.displayOnly(baseParams.windShearDeg);
     rangeDiffusion.displayOnly(baseParams.eddyDiffusivityM2S);
+    rangeSuzukiA.displayOnly(baseParams.adsSuzukiA);
+    rangeFtt.displayOnly(baseParams.adsFallTimeThresholdSec);
   };
 
   const handleImportTimeSeries = async (file: File): Promise<void> => {
@@ -637,7 +812,6 @@ function main(): void {
       const ts = await parseTimeSeriesFile(file);
       loadedTimeSeries = ts;
 
-      // Auto-sync simulation & eruption duration to match the loaded schedule
       durations.simulationDurationMin = Math.max(10, Math.min(1440, ts.durationMin));
       durations.eruptionDurationMin = Math.max(
         5,
@@ -654,8 +828,11 @@ function main(): void {
       elTimeSeriesStatus.className = 'import-status active';
       elTimeSeriesStatus.textContent = `Active: ${ts.fileName} (${ts.keyframes.length} timestamps · ${ts.activeFields.join(', ')})`;
 
-      // Restart from T=0 (or pre-warm a tiny step so plume starts immediately)
-      simulation.scrubTo(Math.min(12, durations.simulationDurationMin * 0.15), durations.simulationDurationMin, resolveStateAt);
+      simulation.scrubTo(
+        Math.min(12, durations.simulationDurationMin * 0.15),
+        durations.simulationDurationMin,
+        resolveStateAt
+      );
       refreshDepositVisuals(true);
       simulation.depositDirty = false;
       renderSparkline(simulation.simMinutes);
@@ -729,7 +906,7 @@ function main(): void {
 
       if (result.inBoundsCount === 0 || result.maxDepositKgM2 <= 0) {
         throw new Error(
-          `Parsed ${result.sampleCount} samples, but none fell within the 120 km window around ${activePreset.name}.`
+          `Parsed ${result.sampleCount} samples, but none fell within the full GEBCO domain (0°N–25°N, 110°E–134°E).`
         );
       }
 
@@ -743,7 +920,7 @@ function main(): void {
       display.showContours = true;
       toggleIsopach.checked = true;
       toggleContours.checked = true;
-      terrain.isopachMesh.visible = true;
+      terrain.setIsopachVisible(true);
       contours.group.visible = true;
 
       refreshDepositVisuals(true);
@@ -816,7 +993,6 @@ function main(): void {
     },
   });
 
-  // Auto-detect FFmpeg Vite server availability; fall back gracefully to Raw 720p on static hosts
   void SimulationVideoRecorder.checkFfmpegAvailable().then((available) => {
     if (!available) {
       selectVideoMode.value = 'raw-720p';
@@ -920,7 +1096,7 @@ function main(): void {
     URL.revokeObjectURL(url);
   });
 
-  // Smart drag-and-drop: auto-routes time-series schedules vs deposit contour files
+  // Smart drag-and-drop: auto-routes WRF NetCDF/JSON vs time-series schedules vs deposit contour files
   let dragDepth = 0;
   window.addEventListener('dragenter', (e) => {
     e.preventDefault();
@@ -942,7 +1118,38 @@ function main(): void {
     const file = e.dataTransfer?.files?.[0];
     if (!file) return;
 
-    const preview = (await file.slice(0, 600).text()).toLowerCase();
+    const lowerName = file.name.toLowerCase();
+    const headBytes = new Uint8Array(await file.slice(0, 8).arrayBuffer());
+    const isNetCdfMagic =
+      (headBytes.length >= 4 &&
+        headBytes[0] === 0x43 &&
+        headBytes[1] === 0x44 &&
+        headBytes[2] === 0x46 &&
+        (headBytes[3] === 1 || headBytes[3] === 2)) ||
+      (headBytes.length >= 4 &&
+        headBytes[0] === 0x89 &&
+        headBytes[1] === 0x48 &&
+        headBytes[2] === 0x44 &&
+        headBytes[3] === 0x46);
+
+    if (
+      isNetCdfMagic ||
+      lowerName.endsWith('.nc') ||
+      lowerName.endsWith('.cdf') ||
+      lowerName.startsWith('wrfout') ||
+      lowerName.endsWith('.wrfwind.json') ||
+      lowerName.endsWith('.wrfwind')
+    ) {
+      void handleImportWrfFile(file);
+      return;
+    }
+
+    const preview = (await file.slice(0, 700).text()).toLowerCase();
+    if (preview.includes('"ueastms"') && preview.includes('"zkmasl"')) {
+      void handleImportWrfFile(file);
+      return;
+    }
+
     const looksLikeTimeSeries =
       (preview.includes('time_min') ||
         preview.includes('timestamp') ||
@@ -970,17 +1177,20 @@ function main(): void {
   let lastPointerClientY = 0;
 
   const updateRulerStatusText = (info: RulerClampInfo, isPreview = false): void => {
-    const distKm = Math.hypot(info.xKm, info.zKm);
+    const [vx, vz] = terrain.getVentWorldXZ();
+    const dx = info.xKm - vx;
+    const dz = info.zKm - vz;
+    const distKm = Math.hypot(dx, dz);
     const elevText =
       info.groundElevM <= 2
         ? '0 m (Sea)'
         : `+${Math.round(info.groundElevM).toLocaleString()} m`;
     const pText = `${Math.round(info.pressureHpa)} hPa`;
-    if (distKm < 0.25) {
+    if (distKm < 0.3) {
       elRulerStatus.textContent = `${isPreview ? 'Preview' : 'Clamped'}: Vent Summit · ${elevText} (${pText})`;
     } else {
       const [lat, lon] = worldKmToLatLon(info.xKm, info.zKm, activePreset);
-      const brg = ((Math.atan2(info.xKm, -info.zKm) * 180) / Math.PI + 360) % 360;
+      const brg = ((Math.atan2(dx, -dz) * 180) / Math.PI + 360) % 360;
       elRulerStatus.textContent = `${isPreview ? 'Preview' : 'Clamped'}: ${lat.toFixed(3)}°N, ${lon.toFixed(3)}°E (${distKm.toFixed(1)} km ${compassLabel(brg)}) · ${elevText} (${pText})`;
     }
   };
@@ -1029,7 +1239,7 @@ function main(): void {
     }
 
     raycaster.setFromCamera(pointerNdc, camera);
-    const hits = raycaster.intersectObjects([terrain.terrainMesh, terrain.waterMesh], false);
+    const hits = raycaster.intersectObjects(terrain.getRaycastTargets(), false);
     if (hits.length === 0) {
       hideHoverInspector();
       return;
@@ -1050,10 +1260,16 @@ function main(): void {
     const elevM = terrain.sampleElevationMeters(xKm, zKm);
     const [lat, lon] = worldKmToLatLon(xKm, zKm, activePreset);
 
-    const distKm = Math.hypot(xKm, zKm);
-    const bearingDeg = ((Math.atan2(xKm, -zKm) * 180) / Math.PI + 360) % 360;
+    const [vx, vz] = terrain.getVentWorldXZ();
+    const dx = xKm - vx;
+    const dz = zKm - vz;
+    const distKm = Math.hypot(dx, dz);
+    const bearingDeg = ((Math.atan2(dx, -dz) * 180) / Math.PI + 360) % 360;
 
     const depositKgM2 = sampleDepositGrid(getActiveDepositGrid(), xKm, zKm);
+    const airfallKgM2 = importedDeposit
+      ? 0
+      : sampleDepositGrid(simulation.tephraFallGrid, xKm, zKm);
     const pdcFillM = importedDeposit
       ? 0
       : simulation.pdcEngine.sampleIgnimbriteThicknessM(xKm, zKm);
@@ -1072,24 +1288,29 @@ function main(): void {
 
     hoverMarker.visible = true;
     hoverMarker.position.set(xKm, surfaceY + 0.18, zKm);
+    const camDist = camera.position.distanceTo(hoverMarker.position);
+    hoverMarker.scale.setScalar(THREE.MathUtils.clamp(camDist / 75, 0.85, 22));
     hoverRingMat.color.setHex(depositKgM2 >= 10 ? 0xf97316 : 0x38bdf8);
 
     elInspectCoords.textContent = `${lat.toFixed(4)}° N, ${lon.toFixed(4)}° E`;
-    elInspectSource.textContent = importedDeposit ? 'IMPORTED' : 'SIMULATION';
+    elInspectSource.textContent = importedDeposit ? 'IMPORTED' : 'ADS SIM';
     elInspectSource.className = importedDeposit
       ? 'inspector-source imported'
       : 'inspector-source';
     elInspectDist.textContent =
-      distKm < 0.2 ? 'Vent Summit' : `${distKm.toFixed(1)} km ${compassLabel(bearingDeg)}`;
+      distKm < 0.25 ? 'Vent Summit' : `${distKm.toFixed(1)} km ${compassLabel(bearingDeg)}`;
     elInspectElev.textContent =
       elevM >= 0 ? `+${Math.round(elevM).toLocaleString()} m ASL` : `${Math.round(elevM).toLocaleString()} m (Sea)`;
     elInspectLoad.textContent = `${depositKgM2.toFixed(2)} kg/m²`;
     elInspectThick.textContent = thicknessText;
     if (pdcFillM >= 0.02) {
+      elInspectAirfallRow.classList.remove('hidden');
+      elInspectAirfall.textContent = `${airfallKgM2.toFixed(2)} kg/m²`;
       elInspectPdcRow.classList.remove('hidden');
       elInspectPdc.textContent =
         pdcFillM >= 1.0 ? `${pdcFillM.toFixed(2)} m` : `${(pdcFillM * 100).toFixed(1)} cm`;
     } else {
+      elInspectAirfallRow.classList.add('hidden');
       elInspectPdcRow.classList.add('hidden');
     }
     elInspectHazard.textContent = hazard.label;
@@ -1124,7 +1345,7 @@ function main(): void {
       pointerNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
       pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
       raycaster.setFromCamera(pointerNdc, camera);
-      const hits = raycaster.intersectObjects([terrain.terrainMesh, terrain.waterMesh], false);
+      const hits = raycaster.intersectObjects(terrain.getRaycastTargets(), false);
       if (hits.length > 0) {
         const pt = hits[0].point;
         if (!display.showAltitudeRuler) {
@@ -1171,7 +1392,7 @@ function main(): void {
     elCoords.textContent = `${preset.coordinates} · ${preset.volcanoType}`;
     elScenario.textContent = preset.scenarioTitle;
     elSummary.textContent = preset.scenarioSummary;
-    elDemBadge.textContent = 'DEM: Loading GEBCO 15″ tile…';
+    elDemBadge.textContent = 'DEM: Loading Full-Range GEBCO…';
     elDemBadge.classList.remove('fallback');
 
     baseParams.coupledBuoyancy = preset.params.coupledBuoyancy;
@@ -1192,20 +1413,46 @@ function main(): void {
     rangeWindDir.updateFromValue(preset.params.windDirectionDeg);
     rangeWindShear.updateFromValue(preset.params.windShearDeg);
     rangeDiffusion.updateFromValue(preset.params.eddyDiffusivityM2S);
+    rangeSuzukiA.updateFromValue(preset.params.adsSuzukiA);
+    rangeFtt.updateFromValue(preset.params.adsFallTimeThresholdSec);
 
-    const demTile = await demStore.loadTile(preset.id);
+    // Keep user's loaded WRF NetCDF active if one is loaded; otherwise use preset default WRF mode
+    if (!wrfWindModel.getLoadedWrfGrid()) {
+      baseParams.wrfWindMode = preset.params.wrfWindMode;
+      selectWrfMode.value = preset.params.wrfWindMode;
+    }
+    baseParams.wrfPblStability = preset.params.wrfPblStability;
+    selectWrfStability.value = preset.params.wrfPblStability;
+
+    // Load single unified un-spliced full-range GEBCO DEM (cached after first fetch)
+    const fullDem: LoadedFullDem | null = await demStore.loadFullRange();
     if (token !== presetRequestToken) return;
 
-    if (demTile) {
-      elDemBadge.textContent = `DEM: GEBCO ${demTile.resolutionArcSec}″ (${demTile.gridSize}×${demTile.gridSize} real topo)`;
+    let activeDem: LoadedFullDem | LoadedDemTile | null = fullDem;
+    if (fullDem) {
+      elDemBadge.textContent = `DEM: Unified GEBCO ${fullDem.latMin}°–${fullDem.latMax}°N, ${fullDem.lonMin}°–${fullDem.lonMax}°E (${fullDem.gridWidth}×${fullDem.gridHeight}, ${fullDem.resolutionArcSec}″)`;
       elDemBadge.classList.remove('fallback');
     } else {
-      elDemBadge.textContent = 'DEM: Procedural fallback';
-      elDemBadge.classList.add('fallback');
+      activeDem = await demStore.loadTile(preset.id);
+      if (token !== presetRequestToken) return;
+      if (activeDem) {
+        elDemBadge.textContent = `DEM: GEBCO ${activeDem.resolutionArcSec}″ tile (${activeDem.gridSize}×${activeDem.gridSize})`;
+        elDemBadge.classList.remove('fallback');
+      } else {
+        elDemBadge.textContent = 'DEM: Procedural fallback';
+        elDemBadge.classList.add('fallback');
+      }
     }
 
-    terrain.applyPreset(preset, demTile);
-    terrain.landmarksGroup.visible = display.showLandmarks;
+    terrain.applyPreset(preset, activeDem);
+    terrain.setLandmarksVisible(display.showLandmarks);
+    terrain.setIsopachVisible(display.showIsopach);
+    terrain.setWireframeVisible(display.showWireframe);
+
+    // Sync WRF-ARW 3D wind engine terrain cache & local wind arrows to active volcano
+    wrfWindModel.syncTerrain(terrain, preset);
+    const [ventX, ventZ] = terrain.getVentWorldXZ();
+    windViz.setVentCenter(ventX, ventZ);
 
     const ventPos = terrain.getVentPosition();
     ventLight.position.set(ventPos.x, ventPos.y + 1.4, ventPos.z);
@@ -1213,10 +1460,11 @@ function main(): void {
     camera.position.set(...preset.defaultCameraPos);
     controls.target.set(...preset.defaultTarget);
     controls.update();
+    terrain.updateRenderDistance(camera.position, getEffectiveCullDistKm());
 
     simulation.syncTerrain();
     simulation.scrubTo(0, durations.simulationDurationMin, resolveStateAt);
-    const clampedInfo = altitudeRuler.clampAt(0, 0, terrain);
+    const clampedInfo = altitudeRuler.clampToVent(terrain);
     updateRulerStatusText(clampedInfo, false);
     refreshDepositVisuals(true);
     simulation.depositDirty = false;
@@ -1231,7 +1479,7 @@ function main(): void {
   const toggleIsopach = document.getElementById('toggle-isopach') as HTMLInputElement;
   toggleIsopach.addEventListener('change', () => {
     display.showIsopach = toggleIsopach.checked;
-    terrain.isopachMesh.visible = display.showIsopach;
+    terrain.setIsopachVisible(display.showIsopach);
   });
 
   const toggleContours = document.getElementById('toggle-contours') as HTMLInputElement;
@@ -1239,7 +1487,11 @@ function main(): void {
     display.showContours = toggleContours.checked;
     contours.group.visible = display.showContours;
     if (display.showContours) {
-      contours.update(getActiveDepositGrid(), (x, z) => terrain.sampleSurfaceY(x, z));
+      contours.update(
+        getActiveDepositGrid(),
+        (x, z) => terrain.sampleSurfaceY(x, z),
+        terrain.getVentWorldXZ()
+      );
     }
   });
 
@@ -1269,20 +1521,21 @@ function main(): void {
     if (isRulerClampMode) {
       setRulerClampMode(false, false);
     }
-    const info = altitudeRuler.clampAt(0, 0, terrain);
+    const info = altitudeRuler.clampToVent(terrain);
     updateRulerStatusText(info, false);
   });
 
   const toggleLandmarks = document.getElementById('toggle-landmarks') as HTMLInputElement;
   toggleLandmarks.addEventListener('change', () => {
     display.showLandmarks = toggleLandmarks.checked;
-    terrain.landmarksGroup.visible = display.showLandmarks;
+    terrain.setLandmarksVisible(display.showLandmarks);
+    terrain.updateRenderDistance(camera.position, getEffectiveCullDistKm());
   });
 
   const toggleWireframe = document.getElementById('toggle-wireframe') as HTMLInputElement;
   toggleWireframe.addEventListener('change', () => {
     display.showWireframe = toggleWireframe.checked;
-    terrain.wireframeMesh.visible = display.showWireframe;
+    terrain.setWireframeVisible(display.showWireframe);
   });
 
   const toggleAutoOrbit = document.getElementById('toggle-auto-orbit') as HTMLInputElement;
@@ -1327,11 +1580,7 @@ function main(): void {
     btnPlay.textContent = 'Pause';
   });
 
-  btnCamera.addEventListener('click', () => {
-    camera.position.set(...activePreset.defaultCameraPos);
-    controls.target.set(...activePreset.defaultTarget);
-    controls.update();
-  });
+  btnCamera.addEventListener('click', focusActiveVolcano);
 
   btnTogglePanel.addEventListener('click', () => {
     const collapsed = panelBody.classList.toggle('collapsed');
@@ -1339,6 +1588,7 @@ function main(): void {
   });
 
   syncTimelineDurations();
+  applyRenderDistance(DEFAULT_RENDER_DISTANCE_KM);
   void applyVolcanoPreset(activePreset, false);
 
   window.addEventListener('resize', () => {
@@ -1379,7 +1629,11 @@ function main(): void {
       terrain.updateIsopachTexture(simulation.depositGrid);
       simulation.depositDirty = false;
       if (display.showContours && contourAccum >= 0.3) {
-        contours.update(simulation.depositGrid, (x, z) => terrain.sampleSurfaceY(x, z));
+        contours.update(
+          simulation.depositGrid,
+          (x, z) => terrain.sampleSurfaceY(x, z),
+          terrain.getVentWorldXZ()
+        );
         contourAccum = 0;
       }
     }
@@ -1403,6 +1657,8 @@ function main(): void {
     if (videoRecorder.phase === 'idle' || videoRecorder.phase === 'recording') {
       controls.update();
     }
+
+    const chunkStats = terrain.updateRenderDistance(camera.position, getEffectiveCullDistKm());
     renderer.render(scene, camera);
 
     if (videoRecorder.isActive() && !videoRecorder.isBackpressured()) {
@@ -1455,6 +1711,20 @@ function main(): void {
         : `${activePreset.name} — ${stats.phaseLabel}`;
       scrubber.value = stats.simMinutes.toFixed(1);
 
+      // Chunk & full-region physics status readout
+      elRenderChunksInfo.textContent = `Chunks: ${chunkStats.visibleChunks}/${chunkStats.totalChunks} (${chunkStats.highLodChunks} HD) · Physics/Exports: Full GEBCO`;
+
+      // Live WRF-ARW 3D wind telemetry
+      const wrfDiag = wrfWindModel.refreshDiagnostics(
+        simulation.simMinutes,
+        currentState.params,
+        !currentState.isTimeSeriesDriven
+      );
+      elWrfSource.textContent = wrfDiag.sourceLabel;
+      elWrfPbl.textContent = `${Math.round(wrfDiag.pblHeightM).toLocaleString()} m`;
+      elWrfFroude.textContent = wrfDiag.froudeNumber.toFixed(2);
+      elWrfUstar.textContent = `${wrfDiag.frictionVelMs.toFixed(2)} m/s`;
+
       // Live hot-gas buoyancy & mass-conservation telemetry
       const depPct =
         stats.eruptedMassKg > 0
@@ -1482,6 +1752,13 @@ function main(): void {
           ? `${pdcVolKm3.toFixed(2)} km³`
           : `${(pdcVolKm3 * 1000).toFixed(1)} ×10⁻³ km³`;
 
+      // 4D ADS airfall telemetry
+      elAdsPeak.textContent =
+        stats.adsMaxLoadKgM2 >= 1000
+          ? `${(stats.adsMaxLoadKgM2 / 1000).toFixed(2)} t/m²`
+          : `${stats.adsMaxLoadKgM2.toFixed(1)} kg/m²`;
+      elAdsPackets.textContent = stats.adsActivePackets.toLocaleString();
+
       if (baseParams.coupledBuoyancy && !loadedTimeSeries) {
         const solvedAboveVent = Math.max(
           0.5,
@@ -1490,7 +1767,6 @@ function main(): void {
         rangeColumnHeight.displayOnly(solvedAboveVent);
       }
 
-      // Update live time-series readout, slider displays, and sparkline playhead
       if (loadedTimeSeries && !importedDeposit) {
         const p = currentState.params;
         const r = currentState.rates;
@@ -1506,6 +1782,8 @@ function main(): void {
         rangeWindDir.displayOnly(p.windDirectionDeg);
         rangeWindShear.displayOnly(p.windShearDeg);
         rangeDiffusion.displayOnly(p.eddyDiffusivityM2S);
+        rangeSuzukiA.displayOnly(p.adsSuzukiA);
+        rangeFtt.displayOnly(p.adsFallTimeThresholdSec);
 
         elRateH.textContent = `${formatSigned(r.dColumnHeightKmPerMin, 2)} km/m`;
         elRateMer.textContent = `${formatSigned(r.dMerPerMin, 3)} /m`;

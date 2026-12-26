@@ -17,6 +17,8 @@ export interface TimeSeriesKeyframe {
   windDirectionDeg?: number;
   windShearDeg?: number;
   eddyDiffusivityM2S?: number;
+  adsSuzukiA?: number;
+  adsFallTimeThresholdSec?: number;
   magmaTempC?: number;
   gasMassFractionPct?: number;
   wetAggregationPct?: number;
@@ -320,6 +322,22 @@ export function evaluateSimulationState(
     baseParams.eddyDiffusivityM2S,
     interpMode
   );
+  const suzukiA = evaluateScalarTrack(
+    tMin,
+    kfs,
+    (k) => k.adsSuzukiA,
+    () => undefined,
+    baseParams.adsSuzukiA,
+    interpMode
+  );
+  const fttSec = evaluateScalarTrack(
+    tMin,
+    kfs,
+    (k) => k.adsFallTimeThresholdSec,
+    () => undefined,
+    baseParams.adsFallTimeThresholdSec,
+    interpMode
+  );
   const magmaT = evaluateScalarTrack(
     tMin,
     kfs,
@@ -380,9 +398,13 @@ export function evaluateSimulationState(
     windDirectionDeg: normalizeDeg(wd.value),
     windShearDeg: clamp(shear.value, -180, 180),
     eddyDiffusivityM2S: clamp(diff.value, 200, 25000),
+    adsSuzukiA: clamp(suzukiA.value, 1.0, 10.0),
+    adsFallTimeThresholdSec: clamp(fttSec.value, 300, 10800),
     pdcEngineEnabled: hasPdcTrack ? true : baseParams.pdcEngineEnabled,
     pdcCollapseFractionPct: effectivePdcPct,
     pdcBasalFriction: clamp(pdcMu.value, 0.05, 0.25),
+    wrfWindMode: baseParams.wrfWindMode,
+    wrfPblStability: baseParams.wrfPblStability,
   };
 
   const rates: ParameterRates = {
@@ -581,6 +603,8 @@ function parseJsonTimeSeries(text: string, fileName: string): LoadedTimeSeries {
       windDirectionDeg: readNum(row, ['wind_dir_deg', 'windDirectionDeg', 'wind_dir', 'wind_azimuth', 'wd']),
       windShearDeg: readNum(row, ['wind_shear_deg', 'windShearDeg', 'wind_shear', 'shear']),
       eddyDiffusivityM2S: readNum(row, ['eddy_diffusivity_m2s', 'eddyDiffusivityM2S', 'kh', 'diffusion']),
+      adsSuzukiA: readNum(row, ['suzuki_a', 'adsSuzukiA', 'ads_suzuki_a']),
+      adsFallTimeThresholdSec: readNum(row, ['ftt_sec', 'adsFallTimeThresholdSec', 'fall_time_threshold']),
       magmaTempC: readNum(row, ['magma_temp_c', 'magmaTempC', 'temp_c']),
       gasMassFractionPct: readNum(row, ['gas_wt_pct', 'gasMassFractionPct', 'gas_pct']),
       wetAggregationPct: readNum(row, ['wet_agg_pct', 'wetAggregationPct', 'aggregation_pct']),
@@ -666,6 +690,8 @@ function parseTableTimeSeries(text: string, fileName: string): LoadedTimeSeries 
   const idxWd = findValCol(['wind_dir', 'wind_azimuth', 'azimuth', 'wd']);
   const idxShear = findValCol(['wind_shear', 'shear']);
   const idxDiff = findValCol(['eddy_diffusivity', 'kh_m2s', 'diffusion']);
+  const idxSuzukiA = findValCol(['suzuki_a', 'ads_suzuki']);
+  const idxFtt = findValCol(['ftt_sec', 'fall_time_threshold', 'ftt']);
   const idxTemp = findValCol(['magma_temp', 'temp_c']);
   const idxGas = findValCol(['gas_wt', 'gas_pct', 'gas_fraction']);
   const idxAgg = findValCol(['wet_agg', 'aggregation']);
@@ -706,6 +732,8 @@ function parseTableTimeSeries(text: string, fileName: string): LoadedTimeSeries 
       windDirectionDeg: getOptNum(cols, idxWd),
       windShearDeg: getOptNum(cols, idxShear),
       eddyDiffusivityM2S: getOptNum(cols, idxDiff),
+      adsSuzukiA: getOptNum(cols, idxSuzukiA),
+      adsFallTimeThresholdSec: getOptNum(cols, idxFtt),
       magmaTempC: getOptNum(cols, idxTemp),
       gasMassFractionPct: getOptNum(cols, idxGas),
       wetAggregationPct: getOptNum(cols, idxAgg),

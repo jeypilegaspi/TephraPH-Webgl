@@ -4,7 +4,8 @@ import {
   EffectiveSimState,
   SimulationParams,
   SimulationStats,
-  WORLD_SIZE_KM,
+  WORLD_HEIGHT_KM,
+  WORLD_WIDTH_KM,
 } from './types';
 import { VolcanicTerrain } from './terrain';
 import { sampleWindVectorKmPerMin } from './windArrows';
@@ -19,13 +20,16 @@ import {
   solveHotGasPlume,
 } from './plumeSolver';
 import { PyroclasticFlowEngine } from './pdcEngine';
+import { AdsDepositionSolver } from './adsSolver';
 
 export type SimStateResolver = (tMin: number) => EffectiveSimState;
 
 const MAX_PARTICLES = 48000;
-const HALF_WORLD = WORLD_SIZE_KM * 0.5;
-const CELL_SIZE_M = (WORLD_SIZE_KM * 1000.0) / (DEPOSIT_GRID_RES - 1);
-const CELL_AREA_M2 = CELL_SIZE_M * CELL_SIZE_M;
+const HALF_WORLD_X = WORLD_WIDTH_KM * 0.5;
+const HALF_WORLD_Z = WORLD_HEIGHT_KM * 0.5;
+const CELL_SIZE_X_M = (WORLD_WIDTH_KM * 1000.0) / (DEPOSIT_GRID_RES - 1);
+const CELL_SIZE_Z_M = (WORLD_HEIGHT_KM * 1000.0) / (DEPOSIT_GRID_RES - 1);
+const CELL_AREA_M2 = CELL_SIZE_X_M * CELL_SIZE_Z_M;
 
 // Particle physical lifecycle states
 const STATE_INACTIVE = 0;
@@ -125,11 +129,15 @@ const FRAGMENT_SHADER = /* glsl */ `
 
 class Mulberry32 {
   private state: number;
+  private hasSpare = false;
+  private spare = 0;
   constructor(seed = 42026) {
     this.state = seed >>> 0;
   }
   public reset(seed = 42026): void {
     this.state = seed >>> 0;
+    this.hasSpare = false;
+    this.spare = 0;
   }
   public next(): number {
     let t = (this.state += 0x6d2b79f5);
@@ -138,18 +146,26 @@ class Mulberry32 {
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   }
   public gaussian(): number {
+    if (this.hasSpare) {
+      this.hasSpare = false;
+      return this.spare;
+    }
     const u1 = Math.max(1e-6, this.next());
-    const u2 = this.next();
-    return Math.sqrt(-2.0 * Math.log(u1)) * Math.cos(2.0 * Math.PI * u2);
+    const u2 = this.next() * 6.283185307179586;
+    const r = Math.sqrt(-2.0 * Math.log(u1));
+    this.spare = r * Math.sin(u2);
+    this.hasSpare = true;
+    return r * Math.cos(u2);
   }
 }
 
 export class Tephra4DSimulation {
   public readonly points: THREE.Points;
   public readonly pdcEngine: PyroclasticFlowEngine;
-  /** Combined total deposit grid (tephra fall + PDC ignimbrite) in kg/m^2 */
+  public readonly adsSolver: AdsDepositionSolver;
+  /** Combined total deposit grid (ADS airfall tephra + PDC ignimbrite) in kg/m^2 */
   public readonly depositGrid = new Float32Array(DEPOSIT_GRID_RES * DEPOSIT_GRID_RES);
-  /** Pure atmospheric tephra-fall deposit grid (excluding PDC ignimbrite) in kg/m^2 */
+  /** Pure atmospheric ADS tephra-fall deposit grid (excluding PDC ignimbrite) in kg/m^2 */
   public readonly tephraFallGrid = new Float32Array(DEPOSIT_GRID_RES * DEPOSIT_GRID_RES);
 
   // Render buffer attributes
@@ -177,6 +193,8 @@ export class Tephra4DSimulation {
   private readonly pdcVelXKmMin = new Float32Array(MAX_PARTICLES);
   private readonly pdcVelZKmMin = new Float32Array(MAX_PARTICLES);
   private readonly ageMin = new Float32Array(MAX_PARTICLES);
+  private readonly cachedVTermMs = new Float32Array(MAX_PARTICLES);
+  private readonly cachedVTermAltKm = new Float32Array(MAX_PARTICLES);
 
   private readonly material: THREE.ShaderMaterial;
   private readonly rng = new Mulberry32();
@@ -185,6 +203,8 @@ export class Tephra4DSimulation {
 
   public simMinutes = 0;
   private ventElevKmASL = 2.2;
+  private ventXKm = 0.0;
+  private ventZKm = 0.0;
   private spawnCursor = 0;
   private spawnAccumulator = 0;
   private unspawnedMassKg = 0;
@@ -192,10 +212,12 @@ export class Tephra4DSimulation {
   private depositedCount = 0;
   private maxDepositKgM2 = 0;
   private eruptedMassKg = 0;
-  private depositedMassKg = 0;
+  private pdcAndFallbackDepositedMassKg = 0;
   private lastPhaseLabel = 'Ready';
   private lastIntensity = 0;
   private lastPlumeSolution: PlumeSolution | null = null;
+  private lastRawPlumeSolution: PlumeSolution | null = null;
+  private maxUsedParticleSlot = 0;
   public depositDirty = true;
 
   constructor(terrain: VolcanicTerrain) {
@@ -211,9 +233,10 @@ export class Tephra4DSimulation {
     geometry.setAttribute('aSeed', new THREE.BufferAttribute(this.seeds, 1));
     geometry.setAttribute('aHeightFrac', new THREE.BufferAttribute(this.heightFracs, 1));
 
+    const initDpr = typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1;
     this.material = new THREE.ShaderMaterial({
       uniforms: {
-        uPixelRatio: { value: Math.min(window.devicePixelRatio || 1, 2) },
+        uPixelRatio: { value: initDpr },
       },
       vertexShader: VERTEX_SHADER,
       fragmentShader: FRAGMENT_SHADER,
@@ -225,7 +248,17 @@ export class Tephra4DSimulation {
     this.points = new THREE.Points(geometry, this.material);
     this.points.frustumCulled = false;
     this.pdcEngine = new PyroclasticFlowEngine(terrain);
+    this.adsSolver = new AdsDepositionSolver(terrain);
     this.reset();
+  }
+
+  private readVentXZ(): [number, number] {
+    const getVentXZ = (this.terrain as unknown as { getVentWorldXZ?: () => [number, number] }).getVentWorldXZ;
+    if (typeof getVentXZ === 'function') {
+      return getVentXZ.call(this.terrain);
+    }
+    const vp = this.terrain.getVentPosition();
+    return [vp.x, vp.z];
   }
 
   public setPixelRatio(dpr: number): void {
@@ -239,6 +272,7 @@ export class Tephra4DSimulation {
    */
   public syncTerrain(): void {
     this.ventElevKmASL = this.terrain.getVentElevationKmASL();
+    [this.ventXKm, this.ventZKm] = this.readVentXZ();
     for (let i = 0; i < MAX_PARTICLES; i++) {
       const st = this.states[i];
       if (st === STATE_INACTIVE || st === STATE_DEPOSITED) continue;
@@ -249,10 +283,12 @@ export class Tephra4DSimulation {
     }
     (this.points.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
     this.pdcEngine.syncTerrain();
+    this.adsSolver.syncTerrain();
   }
 
   public reset(): void {
     this.ventElevKmASL = this.terrain.getVentElevationKmASL();
+    [this.ventXKm, this.ventZKm] = this.readVentXZ();
     this.simMinutes = 0;
     this.spawnCursor = 0;
     this.spawnAccumulator = 0;
@@ -261,7 +297,9 @@ export class Tephra4DSimulation {
     this.depositedCount = 0;
     this.maxDepositKgM2 = 0;
     this.eruptedMassKg = 0;
-    this.depositedMassKg = 0;
+    this.pdcAndFallbackDepositedMassKg = 0;
+    this.lastRawPlumeSolution = null;
+    this.maxUsedParticleSlot = 0;
     this.rng.reset(42026);
     this.states.fill(STATE_INACTIVE);
     this.alphas.fill(0);
@@ -269,6 +307,7 @@ export class Tephra4DSimulation {
     this.tephraFallGrid.fill(0);
     this.depositDirty = true;
     this.pdcEngine.reset();
+    this.adsSolver.reset();
     this.syncGeometry();
   }
 
@@ -284,6 +323,22 @@ export class Tephra4DSimulation {
     return this.lastPlumeSolution;
   }
 
+  private getParticleVTermMs(idx: number, altKmASL: number): number {
+    if (Math.abs(altKmASL - this.cachedVTermAltKm[idx]) >= 0.45) {
+      const atm = sampleTropicalAtmosphere(altKmASL);
+      this.cachedVTermMs[idx] = computeTerminalVelocityMs(
+        this.diameterM[idx],
+        this.clastDensityKgM3[idx],
+        atm.densityKgM3,
+        atm.viscosityPaS,
+        atm.pressurePa,
+        atm.tempK
+      );
+      this.cachedVTermAltKm[idx] = altKmASL;
+    }
+    return this.cachedVTermMs[idx];
+  }
+
   public scrubTo(
     targetMinutes: number,
     maxSimMinutes: number,
@@ -291,17 +346,33 @@ export class Tephra4DSimulation {
   ): void {
     const clamped = THREE.MathUtils.clamp(targetMinutes, 0, Math.max(1, maxSimMinutes));
     this.reset();
-    const fixedDt = clamped > 360 ? 0.5 : 0.25;
+    const fixedDt = clamped >= 120 ? 0.75 : clamped > 60 ? 0.5 : 0.25;
     let t = 0;
     while (t < clamped) {
       const step = Math.min(fixedDt, clamped - t);
-      this.stepInternal(step, resolveState);
+      this.stepInternal(step, resolveState, true);
       t += step;
     }
     if (clamped === 0) {
       this.refreshPlumePreview(resolveState);
+    } else {
+      // Project final visual render Y once after fast physics scrub
+      this.refreshRenderYOnly();
     }
     this.syncGeometry();
+  }
+
+  private refreshRenderYOnly(): void {
+    for (let i = 0; i < MAX_PARTICLES; i++) {
+      const st = this.states[i];
+      if (st === STATE_INACTIVE || st === STATE_DEPOSITED) continue;
+      const idx3 = i * 3;
+      this.positions[idx3 + 1] = this.terrain.altitudeKmASLToRenderY(
+        this.positions[idx3],
+        this.positions[idx3 + 2],
+        this.physAltKmASL[i]
+      );
+    }
   }
 
   /**
@@ -322,7 +393,9 @@ export class Tephra4DSimulation {
       this.ventElevKmASL,
       fullPlumeParams,
       this.simMinutes,
-      !state.isTimeSeriesDriven
+      !state.isTimeSeriesDriven,
+      this.ventXKm,
+      this.ventZKm
     );
 
     const useCoupled = params.coupledBuoyancy && !state.hasExplicitHeightTrack;
@@ -341,7 +414,9 @@ export class Tephra4DSimulation {
           massEruptionRate: Math.max(0.01, fullPlumeParams.massEruptionRate * (1.0 - pdcFraction)),
         },
         this.simMinutes,
-        !state.isTimeSeriesDriven
+        !state.isTimeSeriesDriven,
+        this.ventXKm,
+        this.ventZKm
       );
     }
     const effColAboveVent = useCoupled
@@ -374,15 +449,20 @@ export class Tephra4DSimulation {
     const capped = Math.min(dtMinutes, maxSimMinutes - this.simMinutes);
     const maxSubstep = 0.25;
     let remaining = capped;
+    let subCount = 0;
     while (remaining > 1e-5) {
       const sub = Math.min(maxSubstep, remaining);
-      this.stepInternal(sub, resolveState);
       remaining -= sub;
+      const isLast = remaining <= 1e-5;
+      this.stepInternal(sub, resolveState, !isLast);
+      subCount++;
     }
-    this.syncGeometry();
+    if (subCount > 0) {
+      this.syncGeometry();
+    }
   }
 
-  private stepInternal(dtMin: number, resolveState: SimStateResolver): void {
+  private stepInternal(dtMin: number, resolveState: SimStateResolver, skipRenderY = false): void {
     this.simMinutes += dtMin;
     const dtSec = dtMin * 60.0;
     const state = resolveState(this.simMinutes);
@@ -391,17 +471,25 @@ export class Tephra4DSimulation {
     const useNaturalGusts = !state.isTimeSeriesDriven;
     this.lastIntensity = intensity;
 
-    // 1. Solve 1D bent-over Woods (1988) hot-gas plume in true km ASL using instantaneous MER (scaled by intensity)
+    // 1. Solve 1D bent-over Woods (1988) hot-gas plume in true km ASL using instantaneous MER (scaled by intensity).
+    //    When post-eruption (intensity <= 0.01) and a cached solution exists, reuse it to avoid redundant ODE passes.
     const fullPlumeParams =
       intensity > 0.01
         ? { ...params, massEruptionRate: params.massEruptionRate * intensity }
         : params;
-    let rawSolution = solveHotGasPlume(
-      this.ventElevKmASL,
-      fullPlumeParams,
-      this.simMinutes,
-      useNaturalGusts
-    );
+    let rawSolution: PlumeSolution;
+    if (intensity <= 0.01 && this.lastRawPlumeSolution) {
+      rawSolution = this.lastRawPlumeSolution;
+    } else {
+      rawSolution = solveHotGasPlume(
+        this.ventElevKmASL,
+        fullPlumeParams,
+        this.simMinutes,
+        useNaturalGusts,
+        this.ventXKm,
+        this.ventZKm
+      );
+    }
 
     const useCoupled = params.coupledBuoyancy && !state.hasExplicitHeightTrack;
     const isCollapsing = useCoupled && rawSolution.isCollapsing;
@@ -423,9 +511,12 @@ export class Tephra4DSimulation {
           massEruptionRate: Math.max(0.01, fullPlumeParams.massEruptionRate * (1.0 - pdcFraction)),
         },
         this.simMinutes,
-        useNaturalGusts
+        useNaturalGusts,
+        this.ventXKm,
+        this.ventZKm
       );
     }
+    this.lastRawPlumeSolution = rawSolution;
 
     const effColAboveVent = useCoupled
       ? rawSolution.columnHeightAboveVentKm
@@ -455,6 +546,7 @@ export class Tephra4DSimulation {
     // 2. Exact Physical Solid-Tephra Mass Conservation during active venting:
     //    dM_solid = MER (kg/s) * intensity * (1 - gasFrac0) * dtSec
     let pdcStepMassKg = 0;
+    let plumeStepMassKg = 0;
     if (intensity > 0.01 && params.massEruptionRate > 0.005) {
       const gasFrac0 = THREE.MathUtils.clamp(params.gasMassFractionPct / 100, 0.005, 0.15);
       const totalSolidStepMassKg =
@@ -462,13 +554,13 @@ export class Tephra4DSimulation {
       this.eruptedMassKg += totalSolidStepMassKg;
 
       pdcStepMassKg = totalSolidStepMassKg * pdcFraction;
-      const plumeStepMassKg = totalSolidStepMassKg - pdcStepMassKg;
+      plumeStepMassKg = totalSolidStepMassKg - pdcStepMassKg;
 
       if (plumeStepMassKg > 0) {
         this.unspawnedMassKg += plumeStepMassKg;
 
-        // Keep super-particle spawn rate smooth (~185/min) regardless of MER so mass conservation is exact!
-        const particlesPerMin = 185.0 * Math.max(0.25, intensity * (1.0 - pdcFraction * 0.5));
+        // Keep super-particle spawn rate smooth (~125/min; ~15k puffs over 2 hr) while ADS handles exact deposition
+        const particlesPerMin = 125.0 * Math.max(0.25, intensity * (1.0 - pdcFraction * 0.5));
         this.spawnAccumulator += particlesPerMin * dtMin;
         const desiredSpawn = Math.floor(this.spawnAccumulator);
         this.spawnAccumulator -= desiredSpawn;
@@ -518,10 +610,35 @@ export class Tephra4DSimulation {
           this.accumulateDeposit(xKm, zKm, massKg, true);
         },
         onPhoenixAsh: (xKm, zKm, launchAltKmASL, massKg, phi) => {
+          this.adsSolver.injectPointPacket(xKm, zKm, launchAltKmASL, massKg, phi);
           this.injectCoIgnimbriteAsh(xKm, zKm, launchAltKmASL, massKg, phi);
         },
       }
     );
+
+    // 2c. Step 4D Stratified Advection-Diffusion-Sedimentation (ADS) Tephra-Fall Solver
+    //     Authoritative continuous mass-conserving deposition for near-vent, medial, and distal airfall tephra.
+    const adsPlumeStepMassKg = isCollapsing ? 0 : plumeStepMassKg;
+    const adsUpdated = this.adsSolver.step(
+      dtMin,
+      this.simMinutes,
+      adsPlumeStepMassKg,
+      params,
+      rawSolution,
+      effColAboveVent,
+      effLnbKmASL,
+      heightScale,
+      useNaturalGusts,
+      this.tephraFallGrid,
+      this.depositGrid
+    );
+    if (adsUpdated) {
+      this.depositDirty = true;
+      const adsMaxCombined = this.adsSolver.getMaxCombinedLoadKgM2();
+      if (adsMaxCombined > this.maxDepositKgM2) {
+        this.maxDepositKgM2 = adsMaxCombined;
+      }
+    }
 
     // 3. Physical Fickian Turbulent Diffusivity (K_h in m^2/s -> sigma in km)
     const sigmaHKm = Math.sqrt(2.0 * Math.max(100, params.eddyDiffusivityM2S) * dtSec) / 1000.0;
@@ -532,8 +649,9 @@ export class Tephra4DSimulation {
     const umbrellaRadKm = rawSolution.umbrellaRadiusKm;
 
     let active = 0;
+    const loopEnd = this.maxUsedParticleSlot;
 
-    for (let i = 0; i < MAX_PARTICLES; i++) {
+    for (let i = 0; i < loopEnd; i++) {
       const st = this.states[i];
       if (st === STATE_INACTIVE || st === STATE_DEPOSITED) continue;
 
@@ -551,25 +669,17 @@ export class Tephra4DSimulation {
         // Sample real 1D hot-gas plume velocity, temperature, radius, and wind-bent axis
         const mappedSolverZ = this.ventElevKmASL + altAboveVent / Math.max(0.1, heightScale);
         const node = samplePlumeNodeAtAltitude(rawSolution, mappedSolverZ);
-        const atm = sampleTropicalAtmosphere(altKmASL);
 
         // Local clast terminal velocity vs plume updraft velocity (Ernst et al. 1996; Bonadonna & Phillips 2003)
-        const vTermMs = computeTerminalVelocityMs(
-          this.diameterM[i],
-          this.clastDensityKgM3[i],
-          atm.densityKgM3,
-          atm.viscosityPaS,
-          atm.pressurePa,
-          atm.tempK
-        );
+        const vTermMs = this.getParticleVTermMs(i, altKmASL);
 
         // Net upward velocity of clast inside convective stem: u_net = u_plume - v_term
         const netUpMs = Math.max(0.5, node.velMs - vTermMs);
         altKmASL += netUpMs * 0.06 * dtMin;
 
-        // Expand toward solved bent-over entrainment radius around wind-bent plume centerline
-        const centerX = node.centerOffsetXKm * heightScale;
-        const centerZ = node.centerOffsetZKm * heightScale;
+        // Expand toward solved bent-over entrainment radius around wind-bent plume centerline at active vent
+        const centerX = this.ventXKm + node.centerOffsetXKm * heightScale;
+        const centerZ = this.ventZKm + node.centerOffsetZKm * heightScale;
         const targetRadiusKm = Math.max(0.35, node.radiusKm * 1.15);
         const theta = this.radialAngle[i] + this.ageMin[i] * 0.4;
         const dxC = x - centerX;
@@ -663,7 +773,7 @@ export class Tephra4DSimulation {
         this.alphas[i] = 0.72;
 
         const pdcSpeed = Math.hypot(this.pdcVelXKmMin[i], this.pdcVelZKmMin[i]);
-        if (Math.abs(x) > HALF_WORLD || Math.abs(z) > HALF_WORLD) {
+        if (Math.abs(x) > HALF_WORLD_X || Math.abs(z) > HALF_WORLD_Z) {
           this.states[i] = STATE_INACTIVE;
           this.alphas[i] = 0;
           continue;
@@ -678,7 +788,7 @@ export class Tephra4DSimulation {
         const aggradedMassKg = this.particleMassKg[i] * depositFrac;
         if (aggradedMassKg > 0) {
           this.particleMassKg[i] -= aggradedMassKg;
-          this.accumulateDeposit(x, z, aggradedMassKg);
+          this.accumulateDeposit(x, z, aggradedMassKg, true);
         }
 
         // Fine ash elutriates upward as buoyant co-ignimbrite phoenix cloud; remaining mass deposits on arrest
@@ -689,6 +799,8 @@ export class Tephra4DSimulation {
           this.rng.next() < 0.08 * dtMin
         ) {
           altKmASL = groundKm + 1.8 + 2.5 * this.rng.next();
+          this.adsSolver.injectPointPacket(x, z, altKmASL, this.particleMassKg[i], this.phis[i]);
+          this.particleMassKg[i] = 0;
           this.states[i] = STATE_DISPERSING;
           active++;
         } else if (pdcSpeed < 0.25 || this.ageMin[i] > 18.0 || this.particleMassKg[i] < 1.0) {
@@ -696,7 +808,7 @@ export class Tephra4DSimulation {
           this.alphas[i] = 0;
           this.depositedCount++;
           if (this.particleMassKg[i] > 0) {
-            this.accumulateDeposit(x, z, this.particleMassKg[i]);
+            this.accumulateDeposit(x, z, this.particleMassKg[i], true);
             this.particleMassKg[i] = 0;
           }
         } else {
@@ -706,14 +818,7 @@ export class Tephra4DSimulation {
         // Gravity-current mushroom cap spreading at Level of Neutral Buoyancy (Sparks et al. 1997 / Costa et al. 2013)
         const atm = sampleTropicalAtmosphere(altKmASL);
         const lnbY = this.lnbAltKmASL[i];
-        const vTermUmbMs = computeTerminalVelocityMs(
-          this.diameterM[i],
-          this.clastDensityKgM3[i],
-          atm.densityKgM3,
-          atm.viscosityPaS,
-          atm.pressurePa,
-          atm.tempK
-        );
+        const vTermUmbMs = this.getParticleVTermMs(i, altKmASL);
 
         // Restoring stratification pull scales with Brunt-Vaisala frequency N(z), while heavy clasts sink toward umbrella base
         const restoreRate = THREE.MathUtils.clamp(atm.bruntVaisalaN * 28.0, 0.28, 0.75);
@@ -722,7 +827,7 @@ export class Tephra4DSimulation {
           vTermUmbMs * 0.025 * dtMin +
           this.rng.gaussian() * sigmaZKm;
 
-        sampleWindVectorKmPerMin(altKmASL, this.simMinutes, params, this.tmpWind, useNaturalGusts);
+        sampleWindVectorKmPerMin(altKmASL, this.simMinutes, params, this.tmpWind, useNaturalGusts, x, z);
         this.capCenterX[i] += this.tmpWind.x * dtMin * 0.92;
         this.capCenterZ[i] += this.tmpWind.z * dtMin * 0.92;
 
@@ -767,47 +872,45 @@ export class Tephra4DSimulation {
             // Accretionary lapilli / porous wet ash aggregate: d ~ 0.35-0.85 mm, rho ~ 650 kg/m^3
             this.diameterM[i] = (0.35 + 0.5 * this.rng.next()) * 1e-3;
             this.clastDensityKgM3[i] = 650.0;
+            this.cachedVTermAltKm[i] = -999;
           }
           this.states[i] = STATE_DISPERSING;
         }
         active++;
       } else if (st === STATE_DISPERSING) {
-        // True ASL 4D advection + Fickian turbulent dispersion + 3-regime Stokes/Intermediate/Newton settling
-        const atm = sampleTropicalAtmosphere(altKmASL);
-        sampleWindVectorKmPerMin(altKmASL, this.simMinutes, params, this.tmpWind, useNaturalGusts);
+        // True ASL 4D advection + WRF 3D orographic vertical wind + Fickian turbulent dispersion + 3-regime settling
+        sampleWindVectorKmPerMin(altKmASL, this.simMinutes, params, this.tmpWind, useNaturalGusts, x, z);
 
         x += this.tmpWind.x * dtMin + this.rng.gaussian() * sigmaHKm;
         z += this.tmpWind.z * dtMin + this.rng.gaussian() * sigmaHKm;
 
-        // Exact 3-regime Ganser (1993) terminal settling with tropical rho_a(z), mu_a(T), and Cunningham slip C_c(P, T)
-        const vTermMs = computeTerminalVelocityMs(
-          this.diameterM[i],
-          this.clastDensityKgM3[i],
-          atm.densityKgM3,
-          atm.viscosityPaS,
-          atm.pressurePa,
-          atm.tempK
-        );
-        altKmASL -= vTermMs * 0.06 * dtMin + this.rng.gaussian() * sigmaZKm;
+        // Cached 3-regime Ganser (1993) terminal settling with tropical rho_a(z), mu_a(T), and Cunningham slip C_c(P, T)
+        const vTermMs = this.getParticleVTermMs(i, altKmASL);
+        altKmASL += (this.tmpWind.y - vTermMs * 0.06) * dtMin + this.rng.gaussian() * sigmaZKm;
 
         this.heats[i] *= Math.max(0, 1 - dtMin * 0.9);
         const curtainSize = THREE.MathUtils.clamp(9.0 + hFrac * 14.0, 7.0, 28.0);
         this.sizes[i] = THREE.MathUtils.lerp(this.sizes[i], curtainSize, Math.min(1, dtMin * 0.45));
         this.alphas[i] = Math.max(0.16, 0.48 - this.ageMin[i] * 0.002);
 
-        if (Math.abs(x) > HALF_WORLD || Math.abs(z) > HALF_WORLD) {
+        if (Math.abs(x) > HALF_WORLD_X || Math.abs(z) > HALF_WORLD_Z) {
           this.states[i] = STATE_INACTIVE;
           this.alphas[i] = 0;
           continue;
         }
 
-        const groundKmASL = this.terrain.sampleGroundKmASL(x, z);
-        if (altKmASL <= groundKmASL) {
-          altKmASL = groundKmASL;
-          this.states[i] = STATE_DEPOSITED;
-          this.alphas[i] = 0;
-          this.depositedCount++;
-          this.accumulateDeposit(x, z, this.particleMassKg[i]);
+        // Skip DEM lookup when clearly above highest terrain in full GEBCO region (~3.65 km ASL)
+        if (altKmASL <= 4.3) {
+          const groundKmASL = this.terrain.sampleGroundKmASL(x, z);
+          if (altKmASL <= groundKmASL) {
+            altKmASL = groundKmASL;
+            this.states[i] = STATE_DEPOSITED;
+            this.alphas[i] = 0;
+            this.depositedCount++;
+            // Airfall tephra ground loading is computed continuously by the 4D ADS solver (adsSolver)
+          } else {
+            active++;
+          }
         } else {
           active++;
         }
@@ -815,7 +918,9 @@ export class Tephra4DSimulation {
 
       this.physAltKmASL[i] = altKmASL;
       this.positions[idx3] = x;
-      this.positions[idx3 + 1] = this.terrain.altitudeKmASLToRenderY(x, z, altKmASL);
+      if (!skipRenderY) {
+        this.positions[idx3 + 1] = this.terrain.altitudeKmASLToRenderY(x, z, altKmASL);
+      }
       this.positions[idx3 + 2] = z;
     }
 
@@ -834,8 +939,8 @@ export class Tephra4DSimulation {
     const idx3 = idx * 3;
     const jitterR = 0.35 * Math.sqrt(this.rng.next());
     const jitterA = this.rng.next() * Math.PI * 2;
-    const x = Math.cos(jitterA) * jitterR;
-    const z = Math.sin(jitterA) * jitterR;
+    const x = this.ventXKm + Math.cos(jitterA) * jitterR;
+    const z = this.ventZKm + Math.sin(jitterA) * jitterR;
     const startAltKmASL = this.ventElevKmASL + 0.05;
 
     this.positions[idx3] = x;
@@ -861,6 +966,7 @@ export class Tephra4DSimulation {
     this.phis[idx] = phi;
     this.diameterM[idx] = Math.pow(2, -phi) * 1e-3;
     this.clastDensityKgM3[idx] = clastRho;
+    this.cachedVTermAltKm[idx] = -999;
     this.isAggregated[idx] = 0;
     this.particleMassKg[idx] = massKg;
 
@@ -891,6 +997,9 @@ export class Tephra4DSimulation {
     this.heightFracs[idx] = 0;
     this.ageMin[idx] = 0;
     this.states[idx] = STATE_ASCENDING;
+    if (idx + 1 > this.maxUsedParticleSlot) {
+      this.maxUsedParticleSlot = idx + 1;
+    }
   }
 
   /**
@@ -916,8 +1025,7 @@ export class Tephra4DSimulation {
       cursor = (cursor + 1) % MAX_PARTICLES;
     }
     if (slot === -1) {
-      // Fallback: preserve exact mass if buffer is completely full of airborne particles
-      this.accumulateDeposit(xKm, zKm, massKg, false);
+      // Visual particle buffer full; physical mass is already conserved inside adsSolver
       return;
     }
 
@@ -930,6 +1038,7 @@ export class Tephra4DSimulation {
     this.phis[slot] = phi;
     this.diameterM[slot] = Math.pow(2, -phi) * 1e-3;
     this.clastDensityKgM3[slot] = computeClastDensityKgM3(phi);
+    this.cachedVTermAltKm[slot] = -999;
     this.isAggregated[slot] = 0;
     this.particleMassKg[slot] = massKg;
 
@@ -941,6 +1050,9 @@ export class Tephra4DSimulation {
     this.heightFracs[slot] = 0.25;
     this.ageMin[slot] = 0;
     this.states[slot] = STATE_DISPERSING;
+    if (slot + 1 > this.maxUsedParticleSlot) {
+      this.maxUsedParticleSlot = slot + 1;
+    }
   }
 
   /**
@@ -948,11 +1060,11 @@ export class Tephra4DSimulation {
    * normalized 3x3 binomial kernel (sum = 1.0000) so total deposited mass is conserved.
    */
   private accumulateDeposit(xKm: number, zKm: number, massKg: number, isPdc = false): void {
-    this.depositedMassKg += massKg;
+    this.pdcAndFallbackDepositedMassKg += massKg;
     const loadKgM2 = massKg / CELL_AREA_M2;
 
-    const fx = ((xKm + HALF_WORLD) / WORLD_SIZE_KM) * (DEPOSIT_GRID_RES - 1);
-    const fz = ((zKm + HALF_WORLD) / WORLD_SIZE_KM) * (DEPOSIT_GRID_RES - 1);
+    const fx = ((xKm + HALF_WORLD_X) / WORLD_WIDTH_KM) * (DEPOSIT_GRID_RES - 1);
+    const fz = ((zKm + HALF_WORLD_Z) / WORLD_HEIGHT_KM) * (DEPOSIT_GRID_RES - 1);
     const cx = Math.round(fx);
     const cz = Math.round(fz);
 
@@ -1011,12 +1123,14 @@ export class Tephra4DSimulation {
       solvedLnbKmASL: this.lastPlumeSolution?.lnbKmASL ?? this.ventElevKmASL,
       isCollapsing: this.lastPlumeSolution?.isCollapsing ?? false,
       eruptedMassKg: this.eruptedMassKg,
-      depositedMassKg: this.depositedMassKg,
+      depositedMassKg: this.adsSolver.getDepositedMassKg() + this.pdcAndFallbackDepositedMassKg,
       ventAirDensityKgM3: ventAtm.densityKgM3,
       pdcActiveParticles: pdcStats.activeParticles,
       pdcMaxRunoutKm: pdcStats.maxRunoutKm,
       pdcMaxFillMeters: pdcStats.maxFillMeters,
       pdcDepositedMassKg: pdcStats.depositedMassKg,
+      adsActivePackets: this.adsSolver.getActivePacketCount(),
+      adsMaxLoadKgM2: this.adsSolver.getMaxAirfallLoadKgM2(),
     };
   }
 }

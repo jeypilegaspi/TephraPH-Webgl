@@ -240,6 +240,11 @@ export class HolographicAltitudeRuler {
     return this.getClampInfo(terrain);
   }
 
+  public clampToVent(terrain: VolcanicTerrain): RulerClampInfo {
+    const [vx, vz] = terrain.getVentWorldXZ();
+    return this.clampAt(vx, vz, terrain);
+  }
+
   public setPreviewPosition(xKm: number, zKm: number, terrain: VolcanicTerrain): RulerClampInfo {
     this.previewActive = true;
     this.previewXKm = xKm;

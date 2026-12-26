@@ -75,7 +75,9 @@ export function solveHotGasPlume(
   ventElevKmASL: number,
   params: SimulationParams,
   simMinutes: number,
-  useNaturalGusts: boolean
+  useNaturalGusts: boolean,
+  ventXKm = 0,
+  ventZKm = 0
 ): PlumeSolution {
   const merKgS = Math.max(1e5, params.massEruptionRate * 1e7);
   const magmaTempK = params.magmaTempC + 273.15;
@@ -176,9 +178,18 @@ export function solveHotGasPlume(
     // Adaptive arc-length step resolves narrow vents accurately (ds ~ 0.35*r, clamped 5..45 m)
     const dsM = THREE.MathUtils.clamp(r * 0.35, 5.0, 45.0);
 
-    // Ambient wind vector at true altitude zKm (km/min -> m/s)
-    sampleWindVectorKmPerMin(zKm, simMinutes, params, tmpWind, useNaturalGusts);
+    // Ambient 3D WRF wind vector at bent plume centerline world (x, z) and true altitude zKm (km/min -> m/s)
+    sampleWindVectorKmPerMin(
+      zKm,
+      simMinutes,
+      params,
+      tmpWind,
+      useNaturalGusts,
+      ventXKm + offsetXKm,
+      ventZKm + offsetZKm
+    );
     const wx = tmpWind.x / 0.06;
+    const wy = tmpWind.y / 0.06;
     const wz = tmpWind.z / 0.06;
     const windSpeedSq = wx * wx + wz * wz;
 
@@ -214,9 +225,9 @@ export function solveHotGasPlume(
     const keDissipation = 0.5 * relVelSq * dAirFlux;
     tempK = Math.max(50.0, (mixedEnthalpy - expansionWork + keDissipation) / (nextTotalFlux * nextCpMix));
 
-    // 3. Vertical & horizontal momentum conservation along arc length ds
+    // 3. Vertical & horizontal momentum conservation along arc length ds (including entrained WRF vertical wind wy)
     const buoyantForcePerM = Math.PI * r * r * GRAVITY * (atm.densityKgM3 - rhoMix);
-    const wNext = (totalFlux * w + buoyantForcePerM * dsM) / nextTotalFlux;
+    const wNext = (totalFlux * w + buoyantForcePerM * dsM + wy * dAirFlux) / nextTotalFlux;
     const uxNext = (totalFlux * ux + wx * dAirFlux) / nextTotalFlux;
     const uzNext = (totalFlux * uz + wz * dAirFlux) / nextTotalFlux;
 

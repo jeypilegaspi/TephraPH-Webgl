@@ -280,6 +280,10 @@ export class SimulationVideoRecorder {
     this.savedTarget.copy(controls.target);
     this.savedAutoRotate = controls.autoRotate;
 
+    const [ventX, ventZ] = terrain.getVentWorldXZ();
+    this.topTarget.set(ventX, 0, ventZ);
+    this.topCamPos.set(ventX, 220, ventZ + 1.5);
+
     controls.autoRotate = false;
     controls.enabled = false;
 
@@ -820,7 +824,7 @@ export class SimulationVideoRecorder {
     ctx.fillStyle = '#64748b';
     ctx.font = '500 14px Inter, Segoe UI, system-ui, sans-serif';
     ctx.fillText(
-      `${preset.name} · ${preset.province} · GEBCO 15″ DEM · Coupled MTT/Woods Hot-Gas Physics`,
+      `${preset.name} · ${preset.province} · Full-Range GEBCO DEM · WRF-ARW 3D Wind · MTT/Woods Physics`,
       0,
       78
     );

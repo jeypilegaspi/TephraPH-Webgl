@@ -1,4 +1,24 @@
-import { VolcanoPreset } from './types';
+import { geoToWorldKm, VolcanoPreset } from './types';
+
+function makeVentCamera(
+  lat: number,
+  lon: number,
+  camOffset: [number, number, number],
+  targetOffset: [number, number, number]
+): {
+  ventXKm: number;
+  ventZKm: number;
+  defaultCameraPos: [number, number, number];
+  defaultTarget: [number, number, number];
+} {
+  const [ventXKm, ventZKm] = geoToWorldKm(lat, lon);
+  return {
+    ventXKm,
+    ventZKm,
+    defaultCameraPos: [ventXKm + camOffset[0], camOffset[1], ventZKm + camOffset[2]],
+    defaultTarget: [ventXKm + targetOffset[0], targetOffset[1], ventZKm + targetOffset[2]],
+  };
+}
 
 export const PHILIPPINE_VOLCANO_PRESETS: VolcanoPreset[] = [
   {
@@ -7,6 +27,7 @@ export const PHILIPPINE_VOLCANO_PRESETS: VolcanoPreset[] = [
     province: 'Albay, Bicol Region',
     lat: 13.257,
     lon: 123.685,
+    ...makeVentCamera(13.257, 123.685, [-48, 36, 64], [-4, 4.5, 4]),
     coordinates: '13.257° N, 123.685° E',
     elevationM: 2462,
     volcanoType: 'Symmetrical Stratovolcano',
@@ -15,8 +36,6 @@ export const PHILIPPINE_VOLCANO_PRESETS: VolcanoPreset[] = [
       'Basaltic-andesite stratovolcano (950 °C, 3.8 wt% H2O) overlooking Albay Gulf. Prevailing Amihan trades push tephra WSW toward Camalig & Guinobatan.',
     waterLevel: 0.24,
     waterColor: 0x0b3954,
-    defaultCameraPos: [-38, 28, 52],
-    defaultTarget: [-4, 4.5, 4],
     params: {
       columnHeightKm: 12.5,
       coupledBuoyancy: true,
@@ -29,9 +48,13 @@ export const PHILIPPINE_VOLCANO_PRESETS: VolcanoPreset[] = [
       windDirectionDeg: 238,
       windShearDeg: 25,
       eddyDiffusivityM2S: 3500,
+      adsSuzukiA: 3.0,
+      adsFallTimeThresholdSec: 3600,
       pdcEngineEnabled: true,
       pdcCollapseFractionPct: 0,
       pdcBasalFriction: 0.14,
+      wrfWindMode: 'wrf-physics',
+      wrfPblStability: 'unstable',
     },
     landmarks: [
       { name: 'Legazpi City', xKm: 7.5, zKm: 12.2 },
@@ -48,6 +71,7 @@ export const PHILIPPINE_VOLCANO_PRESETS: VolcanoPreset[] = [
     province: 'Batangas, CALABARZON',
     lat: 14.002,
     lon: 120.993,
+    ...makeVentCamera(14.002, 120.993, [-44, 32, 58], [2, 3.5, -8]),
     coordinates: '14.002° N, 120.993° E',
     elevationM: 311,
     volcanoType: 'Caldera & Tuff Cone (Volcano Island)',
@@ -56,8 +80,6 @@ export const PHILIPPINE_VOLCANO_PRESETS: VolcanoPreset[] = [
       'Steam-rich phreatomagmatic eruption (850 °C, 5.5 wt% vapor) inside Taal Lake caldera. High wet ash aggregation (60%) produces heavy wet ashfall across Tagaytay, Cavite & Laguna.',
     waterLevel: 0.58,
     waterColor: 0x0e4d64,
-    defaultCameraPos: [-34, 24, 46],
-    defaultTarget: [2, 3.5, -8],
     params: {
       columnHeightKm: 15.0,
       coupledBuoyancy: true,
@@ -70,9 +92,13 @@ export const PHILIPPINE_VOLCANO_PRESETS: VolcanoPreset[] = [
       windDirectionDeg: 18,
       windShearDeg: -15,
       eddyDiffusivityM2S: 4200,
+      adsSuzukiA: 3.4,
+      adsFallTimeThresholdSec: 3600,
       pdcEngineEnabled: true,
       pdcCollapseFractionPct: 0,
       pdcBasalFriction: 0.12,
+      wrfWindMode: 'wrf-physics',
+      wrfPblStability: 'unstable',
     },
     landmarks: [
       { name: 'Tagaytay Ridge', xKm: -3.0, zKm: -12.5 },
@@ -91,6 +117,7 @@ export const PHILIPPINE_VOLCANO_PRESETS: VolcanoPreset[] = [
     province: 'Zambales / Tarlac / Pampanga',
     lat: 15.143,
     lon: 120.35,
+    ...makeVentCamera(15.143, 120.35, [-68, 52, 86], [-8, 12, 6]),
     coordinates: '15.143° N, 120.350° E',
     elevationM: 1486,
     volcanoType: 'Stratovolcano / 1991 Caldera',
@@ -99,8 +126,6 @@ export const PHILIPPINE_VOLCANO_PRESETS: VolcanoPreset[] = [
       'Gas-rich dacite eruption (800 °C, 6.0 wt% H2O) penetrating deep into the tropical stratosphere with Typhoon Yunya aggregation (45%). Schedule climactic valley-filling PDCs (45% mass) via Time File (pdc_pct) or the PDC slider.',
     waterLevel: 0.22,
     waterColor: 0x0a344c,
-    defaultCameraPos: [-52, 42, 66],
-    defaultTarget: [-6, 12, 6],
     params: {
       columnHeightKm: 34.0,
       coupledBuoyancy: true,
@@ -113,9 +138,13 @@ export const PHILIPPINE_VOLCANO_PRESETS: VolcanoPreset[] = [
       windDirectionDeg: 245,
       windShearDeg: -55,
       eddyDiffusivityM2S: 7500,
+      adsSuzukiA: 4.2,
+      adsFallTimeThresholdSec: 3600,
       pdcEngineEnabled: true,
       pdcCollapseFractionPct: 0,
       pdcBasalFriction: 0.07,
+      wrfWindMode: 'wrf-physics',
+      wrfPblStability: 'unstable',
     },
     landmarks: [
       { name: 'Clark / Angeles', xKm: 25.0, zKm: 3.5 },
@@ -132,6 +161,7 @@ export const PHILIPPINE_VOLCANO_PRESETS: VolcanoPreset[] = [
     province: 'Negros Occidental & Oriental',
     lat: 10.412,
     lon: 123.132,
+    ...makeVentCamera(10.412, 123.132, [-50, 36, 64], [-6, 4.5, 2]),
     coordinates: '10.412° N, 123.132° E',
     elevationM: 2465,
     volcanoType: 'Complex Stratovolcano',
@@ -140,8 +170,6 @@ export const PHILIPPINE_VOLCANO_PRESETS: VolcanoPreset[] = [
       'Andesitic stratovolcano (920 °C, 3.2 wt% H2O) in Negros. Easterly winds drive tephra westward across La Castellana, La Carlota, and Bago City.',
     waterLevel: null,
     waterColor: 0x0b3954,
-    defaultCameraPos: [-40, 28, 52],
-    defaultTarget: [-6, 4.5, 2],
     params: {
       columnHeightKm: 9.5,
       coupledBuoyancy: true,
@@ -154,9 +182,13 @@ export const PHILIPPINE_VOLCANO_PRESETS: VolcanoPreset[] = [
       windDirectionDeg: 262,
       windShearDeg: 20,
       eddyDiffusivityM2S: 3200,
+      adsSuzukiA: 2.6,
+      adsFallTimeThresholdSec: 3600,
       pdcEngineEnabled: true,
       pdcCollapseFractionPct: 0,
       pdcBasalFriction: 0.15,
+      wrfWindMode: 'wrf-physics',
+      wrfPblStability: 'unstable',
     },
     landmarks: [
       { name: 'Canlaon City', xKm: 11.5, zKm: 2.5 },
@@ -172,6 +204,7 @@ export const PHILIPPINE_VOLCANO_PRESETS: VolcanoPreset[] = [
     province: 'Sorsogon, Bicol Region',
     lat: 12.769,
     lon: 124.056,
+    ...makeVentCamera(12.769, 124.056, [-46, 34, 60], [-4, 4, -2]),
     coordinates: '12.769° N, 124.056° E',
     elevationM: 1565,
     volcanoType: 'Stratovolcano in Irosin Caldera',
@@ -180,8 +213,6 @@ export const PHILIPPINE_VOLCANO_PRESETS: VolcanoPreset[] = [
       'Hydrothermal-influenced vent (760 °C, 3.5 wt% vapor) inside Irosin Caldera. Ash plumes impact Juban, Irosin, and Casiguran along the western flanks.',
     waterLevel: 0.24,
     waterColor: 0x0b3954,
-    defaultCameraPos: [-36, 26, 48],
-    defaultTarget: [-4, 4, -2],
     params: {
       columnHeightKm: 7.0,
       coupledBuoyancy: true,
@@ -194,9 +225,13 @@ export const PHILIPPINE_VOLCANO_PRESETS: VolcanoPreset[] = [
       windDirectionDeg: 295,
       windShearDeg: 18,
       eddyDiffusivityM2S: 2800,
+      adsSuzukiA: 2.4,
+      adsFallTimeThresholdSec: 3600,
       pdcEngineEnabled: true,
       pdcCollapseFractionPct: 0,
       pdcBasalFriction: 0.16,
+      wrfWindMode: 'wrf-physics',
+      wrfPblStability: 'unstable',
     },
     landmarks: [
       { name: 'Irosin', xKm: -6.5, zKm: 7.5 },
@@ -212,6 +247,7 @@ export const PHILIPPINE_VOLCANO_PRESETS: VolcanoPreset[] = [
     province: 'Camiguin Island, Northern Mindanao',
     lat: 9.203,
     lon: 124.673,
+    ...makeVentCamera(9.203, 124.673, [-44, 32, 56], [-2, 3.5, -1]),
     coordinates: '9.203° N, 124.673° E',
     elevationM: 1332,
     volcanoType: 'Island Stratovolcano / Dome Complex',
@@ -220,8 +256,6 @@ export const PHILIPPINE_VOLCANO_PRESETS: VolcanoPreset[] = [
       'Steep Camiguin dome volcano (880 °C, 3.0 wt% H2O). Raising MER while lowering Gas wt% (or lowering magma temperature) crosses the Woods (1988) buoyancy-failure threshold and triggers pyroclastic density current (PDC) collapse.',
     waterLevel: 0.42,
     waterColor: 0x0a3d62,
-    defaultCameraPos: [-34, 24, 44],
-    defaultTarget: [-2, 3.5, -1],
     params: {
       columnHeightKm: 10.5,
       coupledBuoyancy: true,
@@ -234,9 +268,13 @@ export const PHILIPPINE_VOLCANO_PRESETS: VolcanoPreset[] = [
       windDirectionDeg: 280,
       windShearDeg: 22,
       eddyDiffusivityM2S: 3200,
+      adsSuzukiA: 2.8,
+      adsFallTimeThresholdSec: 3600,
       pdcEngineEnabled: true,
       pdcCollapseFractionPct: 0,
       pdcBasalFriction: 0.13,
+      wrfWindMode: 'wrf-physics',
+      wrfPblStability: 'unstable',
     },
     landmarks: [
       { name: 'Mambajao', xKm: 5.5, zKm: -4.2 },

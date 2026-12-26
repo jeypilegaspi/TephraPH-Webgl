@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { DEPOSIT_GRID_RES, WORLD_SIZE_KM } from './types';
+import { DEPOSIT_GRID_RES, WORLD_HEIGHT_KM, WORLD_WIDTH_KM } from './types';
 
 export interface ContourLevelSpec {
   /** Threshold in kg/m^2 */
@@ -17,16 +17,17 @@ export const CONTOUR_LEVELS: ContourLevelSpec[] = [
   { valueKgM2: 400, label: '400 kg/m² (40 cm)', colorHex: 0xef4444 },
 ];
 
-const HALF_WORLD = WORLD_SIZE_KM * 0.5;
+const HALF_WORLD_X = WORLD_WIDTH_KM * 0.5;
+const HALF_WORLD_Z = WORLD_HEIGHT_KM * 0.5;
 
 /**
- * Bilinearly samples a DEPOSIT_GRID_RES x DEPOSIT_GRID_RES deposit grid (kg/m^2)
- * at world coordinate (xKm, zKm).
+ * Bilinearly samples a full-GEBCO DEPOSIT_GRID_RES x DEPOSIT_GRID_RES deposit grid (kg/m^2)
+ * at full-GEBCO world coordinate (xKm, zKm).
  */
 export function sampleDepositGrid(grid: Float32Array, xKm: number, zKm: number): number {
   const maxIdx = DEPOSIT_GRID_RES - 1;
-  const fx = ((xKm + HALF_WORLD) / WORLD_SIZE_KM) * maxIdx;
-  const fz = ((zKm + HALF_WORLD) / WORLD_SIZE_KM) * maxIdx;
+  const fx = ((xKm + HALF_WORLD_X) / WORLD_WIDTH_KM) * maxIdx;
+  const fz = ((zKm + HALF_WORLD_Z) / WORLD_HEIGHT_KM) * maxIdx;
   if (fx < 0 || fx > maxIdx || fz < 0 || fz > maxIdx) return 0;
 
   const x0 = Math.floor(fx);
@@ -105,12 +106,12 @@ function createContourBadge(text: string, colorHex: number): THREE.Sprite {
     depthTest: false,
   });
   const sprite = new THREE.Sprite(mat);
-  sprite.scale.set(5.4, 1.5, 1);
+  sprite.scale.set(6.4, 1.75, 1);
   return sprite;
 }
 
 /**
- * Generates and renders crisp 3D Marching Squares isopach contour lines draped over the DEM.
+ * Generates and renders crisp 3D Marching Squares isopach contour lines draped over the full GEBCO DEM.
  */
 export class IsopachContourOverlay {
   public readonly group = new THREE.Group();
@@ -142,13 +143,16 @@ export class IsopachContourOverlay {
   public update(
     depositGrid: Float32Array,
     sampleSurfaceY: (xKm: number, zKm: number) => number,
+    ventXZ: [number, number] = [0, 0],
     levels: ContourLevelSpec[] = CONTOUR_LEVELS
   ): void {
     this.clear();
     if (!this.group.visible) return;
 
     const n = DEPOSIT_GRID_RES;
-    const cellKm = WORLD_SIZE_KM / (n - 1);
+    const cellXKm = WORLD_WIDTH_KM / (n - 1);
+    const cellZKm = WORLD_HEIGHT_KM / (n - 1);
+    const [ventX, ventZ] = ventXZ;
 
     const interpEdge = (
       edge: number,
@@ -160,8 +164,8 @@ export class IsopachContourOverlay {
       v01: number,
       threshold: number
     ): [number, number] => {
-      const x0 = -HALF_WORLD + gx * cellKm;
-      const z0 = -HALF_WORLD + gz * cellKm;
+      const x0 = -HALF_WORLD_X + gx * cellXKm;
+      const z0 = -HALF_WORLD_Z + gz * cellZKm;
       const frac = (a: number, b: number) => {
         const denom = b - a;
         if (Math.abs(denom) < 1e-6) return 0.5;
@@ -169,14 +173,14 @@ export class IsopachContourOverlay {
       };
 
       switch (edge) {
-        case 0: // Top: (x0, z0) -> (x0+cell, z0)
-          return [x0 + frac(v00, v10) * cellKm, z0];
-        case 1: // Right: (x0+cell, z0) -> (x0+cell, z0+cell)
-          return [x0 + cellKm, z0 + frac(v10, v11) * cellKm];
-        case 2: // Bottom: (x0, z0+cell) -> (x0+cell, z0+cell)
-          return [x0 + frac(v01, v11) * cellKm, z0 + cellKm];
-        default: // Left: (x0, z0) -> (x0, z0+cell)
-          return [x0, z0 + frac(v00, v01) * cellKm];
+        case 0: // Top: (x0, z0) -> (x0+cellX, z0)
+          return [x0 + frac(v00, v10) * cellXKm, z0];
+        case 1: // Right: (x0+cellX, z0) -> (x0+cellX, z0+cellZ)
+          return [x0 + cellXKm, z0 + frac(v10, v11) * cellZKm];
+        case 2: // Bottom: (x0, z0+cellZ) -> (x0+cellX, z0+cellZ)
+          return [x0 + frac(v01, v11) * cellXKm, z0 + cellZKm];
+        default: // Left: (x0, z0) -> (x0, z0+cellZ)
+          return [x0, z0 + frac(v00, v01) * cellZKm];
       }
     };
 
@@ -184,9 +188,9 @@ export class IsopachContourOverlay {
       const thr = level.valueKgM2;
       const positions: number[] = [];
 
-      // Track furthest point from vent for clean non-overlapping contour label placement
-      let bestLabelX = 0;
-      let bestLabelZ = 0;
+      // Track furthest point from active vent for clean non-overlapping contour label placement
+      let bestLabelX = ventX;
+      let bestLabelZ = ventZ;
       let bestDistSq = -1;
 
       for (let gz = 0; gz < n - 1; gz++) {
@@ -212,11 +216,13 @@ export class IsopachContourOverlay {
             const [ax, az] = interpEdge(eA, gx, gz, v00, v10, v11, v01, thr);
             const [bx, bz] = interpEdge(eB, gx, gz, v00, v10, v11, v01, thr);
 
-            const ay = sampleSurfaceY(ax, az) + 0.16;
-            const by = sampleSurfaceY(bx, bz) + 0.16;
+            const ay = sampleSurfaceY(ax, az) + 0.19;
+            const by = sampleSurfaceY(bx, bz) + 0.19;
             positions.push(ax, ay, az, bx, by, bz);
 
-            const dSq = ax * ax + az * az;
+            const dx = ax - ventX;
+            const dz = az - ventZ;
+            const dSq = dx * dx + dz * dz;
             if (dSq > bestDistSq) {
               bestDistSq = dSq;
               bestLabelX = ax;
@@ -238,13 +244,12 @@ export class IsopachContourOverlay {
       this.levelsGroup.add(new THREE.LineSegments(geom, mat));
 
       // Place one clean contour value label along the outer lobe of each contour level
-      if (bestDistSq > 4) {
-        const shortLabel =
-          thr >= 10 ? `${thr / 10} cm` : `${thr} mm`;
+      if (bestDistSq > 9) {
+        const shortLabel = thr >= 10 ? `${thr / 10} cm` : `${thr} mm`;
         const badge = createContourBadge(shortLabel, level.colorHex);
         badge.position.set(
           bestLabelX,
-          sampleSurfaceY(bestLabelX, bestLabelZ) + 0.95,
+          sampleSurfaceY(bestLabelX, bestLabelZ) + 1.05,
           bestLabelZ
         );
         this.labelsGroup.add(badge);

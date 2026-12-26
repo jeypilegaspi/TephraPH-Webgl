@@ -1,16 +1,18 @@
 import * as THREE from 'three';
 import { GRAVITY, sampleTropicalAtmosphere } from './atmosphere';
 import { VolcanicTerrain } from './terrain';
-import { DEPOSIT_GRID_RES, SimulationParams, WORLD_SIZE_KM } from './types';
+import { DEPOSIT_GRID_RES, SimulationParams, WORLD_HEIGHT_KM, WORLD_WIDTH_KM } from './types';
 
 export const IGNIMBRITE_BULK_DENSITY_KGM3 = 1350.0; // Unconsolidated Pinatubo-type valley ignimbrite (kg/m^3)
 const PDC_BULK_FLOW_DENSITY_KGM3 = 18.0; // Effective density of dense pyroclastic flow + basal surge (kg/m^3)
 const VOELLMY_TURBULENCE_XI_MS2 = 600.0; // Voellmy-Salm Chezy-like turbulent drag parameter xi (m/s^2)
 
 const MAX_PDC_PARTICLES = 16000;
-const HALF_WORLD = WORLD_SIZE_KM * 0.5;
-const CELL_SIZE_M = (WORLD_SIZE_KM * 1000.0) / (DEPOSIT_GRID_RES - 1);
-const CELL_AREA_M2 = CELL_SIZE_M * CELL_SIZE_M;
+const HALF_WORLD_X = WORLD_WIDTH_KM * 0.5;
+const HALF_WORLD_Z = WORLD_HEIGHT_KM * 0.5;
+const CELL_SIZE_X_M = (WORLD_WIDTH_KM * 1000.0) / (DEPOSIT_GRID_RES - 1);
+const CELL_SIZE_Z_M = (WORLD_HEIGHT_KM * 1000.0) / (DEPOSIT_GRID_RES - 1);
+const CELL_AREA_M2 = CELL_SIZE_X_M * CELL_SIZE_Z_M;
 
 const PDC_INACTIVE = 0;
 const PDC_BOILING = 1; // Collapsing collar / fountain slumping onto crater rim & upper flanks
@@ -170,6 +172,8 @@ export class PyroclasticFlowEngine {
   private readonly terrain: VolcanicTerrain;
 
   private ventElevKmASL = 1.0;
+  private ventXKm = 0.0;
+  private ventZKm = 0.0;
   private spawnCursor = 0;
   private spawnAccumulator = 0;
   private unspawnedMassKg = 0;
@@ -193,9 +197,10 @@ export class PyroclasticFlowEngine {
     geometry.setAttribute('aAlpha', new THREE.BufferAttribute(this.alphas, 1));
     geometry.setAttribute('aSeed', new THREE.BufferAttribute(this.seeds, 1));
 
+    const initDpr = typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1;
     this.material = new THREE.ShaderMaterial({
       uniforms: {
-        uPixelRatio: { value: Math.min(window.devicePixelRatio || 1, 2) },
+        uPixelRatio: { value: initDpr },
       },
       vertexShader: PDC_VERTEX_SHADER,
       fragmentShader: PDC_FRAGMENT_SHADER,
@@ -209,12 +214,22 @@ export class PyroclasticFlowEngine {
     this.reset();
   }
 
+  private readVentXZ(): [number, number] {
+    const getVentXZ = (this.terrain as unknown as { getVentWorldXZ?: () => [number, number] }).getVentWorldXZ;
+    if (typeof getVentXZ === 'function') {
+      return getVentXZ.call(this.terrain);
+    }
+    const vp = this.terrain.getVentPosition();
+    return [vp.x, vp.z];
+  }
+
   public setPixelRatio(dpr: number): void {
     this.material.uniforms.uPixelRatio.value = dpr;
   }
 
   public syncTerrain(): void {
     this.ventElevKmASL = this.terrain.getVentElevationKmASL();
+    [this.ventXKm, this.ventZKm] = this.readVentXZ();
     for (let i = 0; i < MAX_PDC_PARTICLES; i++) {
       if (this.states[i] === PDC_INACTIVE) continue;
       const idx3 = i * 3;
@@ -227,6 +242,7 @@ export class PyroclasticFlowEngine {
 
   public reset(): void {
     this.ventElevKmASL = this.terrain.getVentElevationKmASL();
+    [this.ventXKm, this.ventZKm] = this.readVentXZ();
     this.spawnCursor = 0;
     this.spawnAccumulator = 0;
     this.unspawnedMassKg = 0;
@@ -249,8 +265,8 @@ export class PyroclasticFlowEngine {
    */
   public sampleIgnimbriteThicknessM(xKm: number, zKm: number): number {
     const maxIdx = DEPOSIT_GRID_RES - 1;
-    const fx = ((xKm + HALF_WORLD) / WORLD_SIZE_KM) * maxIdx;
-    const fz = ((zKm + HALF_WORLD) / WORLD_SIZE_KM) * maxIdx;
+    const fx = ((xKm + HALF_WORLD_X) / WORLD_WIDTH_KM) * maxIdx;
+    const fz = ((zKm + HALF_WORLD_Z) / WORLD_HEIGHT_KM) * maxIdx;
     if (fx < 0 || fx > maxIdx || fz < 0 || fz > maxIdx) return 0;
     const x0 = Math.floor(fx);
     const z0 = Math.floor(fz);
@@ -441,7 +457,7 @@ export class PyroclasticFlowEngine {
         x += (vx * subDtSec + this.rng.gaussian() * turbLat) / 1000.0;
         z += (vz * subDtSec + this.rng.gaussian() * turbLat) / 1000.0;
 
-        if (Math.abs(x) > HALF_WORLD || Math.abs(z) > HALF_WORLD) {
+        if (Math.abs(x) > HALF_WORLD_X || Math.abs(z) > HALF_WORLD_Z) {
           exited = true;
           break;
         }
@@ -453,7 +469,7 @@ export class PyroclasticFlowEngine {
         // Progressive basal aggradation (Branney & Kokelaar 2002):
         // Continuously builds proximal caldera/flank & valley-fill ignimbrite along entire flow path
         const vCur = Math.hypot(vx, vz);
-        const distFromVentKm = Math.hypot(x, z);
+        const distFromVentKm = Math.hypot(x - this.ventXKm, z - this.ventZKm);
         if (distFromVentKm > this.maxRunoutKm) {
           this.maxRunoutKm = distFromVentKm;
         }
@@ -542,8 +558,8 @@ export class PyroclasticFlowEngine {
     const idx3 = idx * 3;
     const jitterR = (0.3 + 0.35 * merScale) * Math.sqrt(this.rng.next());
     const angle = this.rng.next() * Math.PI * 2;
-    const x = Math.cos(angle) * jitterR;
-    const z = Math.sin(angle) * jitterR;
+    const x = this.ventXKm + Math.cos(angle) * jitterR;
+    const z = this.ventZKm + Math.sin(angle) * jitterR;
     const startAlt = this.ventElevKmASL + 0.08;
 
     this.positions[idx3] = x;
@@ -585,8 +601,8 @@ export class PyroclasticFlowEngine {
     this.depositedMassKg += massKg;
     const loadKgM2 = massKg / CELL_AREA_M2;
 
-    const fx = ((xKm + HALF_WORLD) / WORLD_SIZE_KM) * (DEPOSIT_GRID_RES - 1);
-    const fz = ((zKm + HALF_WORLD) / WORLD_SIZE_KM) * (DEPOSIT_GRID_RES - 1);
+    const fx = ((xKm + HALF_WORLD_X) / WORLD_WIDTH_KM) * (DEPOSIT_GRID_RES - 1);
+    const fz = ((zKm + HALF_WORLD_Z) / WORLD_HEIGHT_KM) * (DEPOSIT_GRID_RES - 1);
     const cx = Math.round(fx);
     const cz = Math.round(fz);
 

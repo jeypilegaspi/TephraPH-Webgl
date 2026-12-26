@@ -31,6 +31,10 @@
             <span>Est. Thickness</span>
             <strong id="inspect-thick">0.0 mm</strong>
           </div>
+          <div class="inspector-row hidden" id="inspect-airfall-row">
+            <span>ADS Airfall Load</span>
+            <strong id="inspect-airfall">0.00 kg/m²</strong>
+          </div>
           <div class="inspector-row hidden" id="inspect-pdc-row">
             <span>PDC Valley Fill</span>
             <strong id="inspect-pdc">0.0 m</strong>
@@ -47,6 +51,12 @@
         <button id="btn-clamp-ruler-hud" class="hud-pill" type="button" title="Click anywhere on terrain or sea to clamp the ruler (or Shift+Click anytime)">
           ⊕ Clamp
         </button>
+        <button id="btn-full-map-hud" class="hud-pill" type="button" title="Zoom out to the entire 0°N–25°N, 110°E–134°E GEBCO archipelago">
+          🗺 Full Map
+        </button>
+        <button id="btn-focus-volcano-hud" class="hud-pill" type="button" title="Center camera on the active volcano summit">
+          ▲ Focus Volcano
+        </button>
       </div>
 
       <div class="clamp-mode-banner hidden" id="clamp-mode-banner">
@@ -56,8 +66,8 @@
 
       <div class="drop-overlay hidden" id="drop-overlay">
         <div class="drop-overlay-box">
-          <strong>Drop Deposit Contour or Time-Variable Schedule File</strong>
-          <span>Auto-detects Time-Series (.csv, .json) or Deposit Map (.csv, .txt, .asc, .geojson)</span>
+          <strong>Drop WRF NetCDF, Deposit Contour, or Time-Series File</strong>
+          <span>Auto-detects WRF (.nc, wrfout*, .wrfwind.json), Time-Series (.csv, .json), or Deposit Map (.csv, .asc, .geojson)</span>
         </div>
       </div>
 
@@ -109,7 +119,7 @@
                 <span id="volcano-elev">2,462 m</span>
               </div>
               <div class="volcano-coords" id="volcano-coords">13.257° N, 123.685° E · Symmetrical Stratovolcano</div>
-              <div class="dem-badge" id="dem-badge">DEM: Loading GEBCO 15″ tile…</div>
+              <div class="dem-badge" id="dem-badge">DEM: Loading Full-Range GEBCO…</div>
               <div class="volcano-scenario" id="volcano-scenario">2018-Style Vulcanian–Subplinian Eruption</div>
               <p class="volcano-summary" id="volcano-summary"></p>
             </div>
@@ -234,7 +244,51 @@
           </section>
 
           <section class="control-group">
-            <h3>4D Tropical Wind &amp; Diffusion</h3>
+            <h3>4D Wind &amp; ADS Deposition Model</h3>
+            <label class="slider-row">
+              <span>Wind Model</span>
+              <select id="param-wrf-mode" class="unit-select" aria-label="Atmospheric wind model">
+                <option value="wrf-physics" selected>WRF-ARW 3D Physics (Desktop/WRF)</option>
+                <option value="wrf-netcdf">Loaded WRF NetCDF (wrfout)</option>
+                <option value="simple-1d">Simple 1D Tropical Jet</option>
+              </select>
+            </label>
+            <label class="slider-row">
+              <span>WRF PBL Stability</span>
+              <select id="param-wrf-stability" class="unit-select" aria-label="WRF planetary boundary layer stability">
+                <option value="unstable" selected>Tropical Daytime (Unstable)</option>
+                <option value="neutral">Neutral</option>
+                <option value="stable">Nocturnal (Stable)</option>
+              </select>
+            </label>
+            <div class="import-controls">
+              <input
+                type="file"
+                id="wrf-file-input"
+                accept=".nc,.cdf,.json,.wrfwind"
+                hidden
+              />
+              <button id="btn-import-wrf" class="btn accent-outline small" type="button" title="Load WRF-ARW NetCDF-3 (wrfout_d01_*) or extracted .wrfwind.json 4D wind cube">
+                Load wrfout (.nc / .json)…
+              </button>
+              <button id="btn-clear-wrf" class="btn secondary small hidden" type="button">
+                Clear WRF
+              </button>
+            </div>
+            <div class="import-status" id="wrf-status">
+              WRF-ARW 3D PBL + Orography active · Drop wrfout_d01*.nc or .wrfwind.json to load.
+            </div>
+            <div class="physics-telemetry" id="wrf-telemetry">
+              <div><span>WRF Source</span><strong id="wrf-source">WRF-ARW 3D PBL + Orography</strong></div>
+              <div><span>PBL Height (h_PBL)</span><strong id="wrf-pbl">1,350 m</strong></div>
+              <div><span>Mountain Froude (Fr)</span><strong id="wrf-froude">0.65</strong></div>
+              <div><span>Friction Vel (u*)</span><strong id="wrf-ustar">0.45 m/s</strong></div>
+            </div>
+            <div class="physics-telemetry" id="ads-telemetry">
+              <div><span>ADS Solver</span><strong>Suzuki + Tephra2</strong></div>
+              <div><span>Peak ADS Airfall</span><strong id="ads-peak">0.0 kg/m²</strong></div>
+              <div><span>Airborne Sheets</span><strong id="ads-packets">0</strong></div>
+            </div>
             <label class="slider-row">
               <span>Jet Wind Speed (15 km) <strong id="val-wind-speed">16 m/s</strong></span>
               <input type="range" id="param-wind-speed" min="0" max="45" step="1" value="16" />
@@ -251,10 +305,25 @@
               <span>Eddy Diffusivity Kₕ <strong id="val-diffusion">3,500 m²/s</strong></span>
               <input type="range" id="param-diffusion" min="400" max="15000" step="200" value="3500" />
             </label>
+            <label class="slider-row" title="Suzuki (1983) vertical column mass-release parameter A: lower values release more tephra from the lower column for heavier near-vent flank deposits; higher values concentrate release near the umbrella LNB.">
+              <span>Suzuki Column Release A <strong id="val-suzuki-a">3.0</strong></span>
+              <input type="range" id="param-suzuki-a" min="1.2" max="8.0" step="0.2" value="3.0" />
+            </label>
+            <label class="slider-row" title="Tephra2 Fall Time Threshold (FTT): transitions horizontal turbulent diffusion from linear Fickian (near-vent coarse clasts) to t^(5/2) atmospheric power-law (distal fine ash).">
+              <span>ADS Fall-Time Threshold <strong id="val-ftt">3,600 s</strong></span>
+              <input type="range" id="param-ftt" min="600" max="7200" step="300" value="3600" />
+            </label>
           </section>
 
           <section class="control-group">
             <h3>Display &amp; Topography</h3>
+            <label class="slider-row" title="Limits 3D WebGL terrain chunk draw distance for smooth GPU performance. Physics, ADS/PDC deposition, CSV export, and 2D Raster PNG export ALWAYS capture the full GEBCO region.">
+              <span>3D Render Distance <strong id="val-render-dist">750 km</strong></span>
+              <input type="range" id="param-render-dist" min="200" max="3200" step="50" value="750" />
+            </label>
+            <div class="ruler-status" id="render-chunks-info">
+              Chunks: 64/64 · Physics &amp; Exports: Full GEBCO (0°–25°N)
+            </div>
             <label class="slider-row">
               <span>Vertical Exaggeration <strong id="val-exag">2.4×</strong></span>
               <input type="range" id="param-exag" min="1" max="5" step="0.2" value="2.4" />
@@ -365,8 +434,11 @@
 
           <div class="panel-actions">
             <button id="btn-reset" class="btn secondary">Reset Eruption</button>
-            <button id="btn-camera" class="btn secondary">Reset View</button>
+            <button id="btn-camera" class="btn secondary">Focus Volcano</button>
           </div>
+          <button id="btn-full-map" class="btn accent-outline small" type="button" title="Zoom out to view the entire 0°N–25°N, 110°E–134°E GEBCO archipelago">
+            Full GEBCO Map View (0°N–25°N)
+          </button>
         </div>
       </aside>
 
